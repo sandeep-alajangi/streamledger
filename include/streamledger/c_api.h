@@ -20,6 +20,7 @@ typedef struct SLShardReader SLShardReader;
 typedef struct SLWebDatasetReader SLWebDatasetReader;
 typedef struct SLPrefetchEngine SLPrefetchEngine;
 typedef struct SLCompiledDag SLCompiledDag;
+typedef struct SLStallProfiler SLStallProfiler;
 
 /// Returns thread-local human-readable error message from the last failed call.
 SL_API const char* sl_last_error(void);
@@ -175,6 +176,25 @@ SL_API int sl_dag_execute_arrow_batch(const SLCompiledDag* dag,
                                       struct ArrowArray* out_batch,
                                       struct ArrowSchema* out_schema,
                                       int use_fused);
+
+/// Automated GPU/MPS input-stall profiler with Chrome/Perfetto JSON export.
+SL_API SLStallProfiler* sl_profiler_create(const char* run_name);
+SL_API void sl_profiler_destroy(SLStallProfiler* profiler);
+SL_API void sl_profiler_record_step(SLStallProfiler* profiler,
+                                    uint64_t step_id,
+                                    uint64_t batch_rows,
+                                    uint64_t step_start_ns,
+                                    uint64_t worker_io_ns,
+                                    uint64_t worker_preproc_ns,
+                                    uint64_t queue_wait_ns,
+                                    uint64_t h2d_copy_ns,
+                                    uint64_t device_compute_ns);
+SL_API int64_t sl_profiler_report_json(const SLStallProfiler* profiler,
+                                       char* out_buf,
+                                       size_t buf_size);
+SL_API int sl_profiler_write_trace(const SLStallProfiler* profiler,
+                                   const char* path,
+                                   size_t max_steps);
 
 #ifdef __cplusplus
 }  // extern "C"

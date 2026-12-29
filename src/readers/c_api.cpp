@@ -12,6 +12,7 @@
 #include "streamledger/dag_ir.hpp"
 #include "streamledger/prefetch_engine.hpp"
 #include "streamledger/shard_reader.hpp"
+#include "streamledger/stall_profiler.hpp"
 
 struct SLShardReader {
   std::unique_ptr<streamledger::MmapShardReader> impl;
@@ -27,6 +28,10 @@ struct SLPrefetchEngine {
 
 struct SLCompiledDag {
   streamledger::CompiledDag impl;
+};
+
+struct SLStallProfiler {
+  streamledger::StallProfiler impl;
 };
 
 namespace {
@@ -550,6 +555,82 @@ int sl_dag_execute_arrow_batch(const SLCompiledDag* dag,
     }
     streamledger::DagExecutor::execute_arrow_batch(
         dag->impl, in_batch, in_schema, out_batch, out_schema, use_fused != 0);
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(e.what());
+    return -1;
+  }
+}
+
+SLStallProfiler* sl_profiler_create(const char* run_name) {
+  clear_error();
+  try {
+    const std::string name = run_name ? std::string(run_name) : "streamledger_run";
+    return new SLStallProfiler{streamledger::StallProfiler(name)};
+  } catch (const std::exception& e) {
+    set_error(e.what());
+    return nullptr;
+  }
+}
+
+void sl_profiler_destroy(SLStallProfiler* profiler) {
+  delete profiler;
+}
+
+void sl_profiler_record_step(SLStallProfiler* profiler,
+                             uint64_t step_id,
+                             uint64_t batch_rows,
+                             uint64_t step_start_ns,
+                             uint64_t worker_io_ns,
+                             uint64_t worker_preproc_ns,
+                             uint64_t queue_wait_ns,
+                             uint64_t h2d_copy_ns,
+                             uint64_t device_compute_ns) {
+  if (profiler == nullptr) return;
+  streamledger::StepTimingRecord rec;
+  rec.step_id = step_id;
+  rec.batch_rows = batch_rows;
+  rec.step_start_ns = step_start_ns;
+  rec.worker_io_ns = worker_io_ns;
+  rec.worker_preproc_ns = worker_preproc_ns;
+  rec.queue_wait_ns = queue_wait_ns;
+  rec.h2d_copy_ns = h2d_copy_ns;
+  rec.device_compute_ns = device_compute_ns;
+  profiler->impl.record_step(rec);
+}
+
+int64_t sl_profiler_report_json(const SLStallProfiler* profiler,
+                                char* out_buf,
+                                size_t buf_size) {
+  clear_error();
+  try {
+    if (profiler == nullptr) {
+      set_error("profiler must not be null");
+      return -1;
+    }
+    const std::string json = profiler->impl.analyze().to_json();
+    if (out_buf != nullptr && buf_size > 0) {
+      const size_t to_copy = std::min(json.size(), buf_size - 1);
+      std::memcpy(out_buf, json.data(), to_copy);
+      out_buf[to_copy] = '\0';
+    }
+    return static_cast<int64_t>(json.size());
+  } catch (const std::exception& e) {
+    set_error(e.what());
+    return -1;
+  }
+}
+
+int sl_profiler_write_trace(const SLStallProfiler* profiler,
+                            const char* path,
+                            size_t max_steps) {
+  clear_error();
+  try {
+    if (profiler == nullptr || path == nullptr) {
+      set_error("profiler and path must not be null");
+      return -1;
+    }
+    profiler->impl.write_chrome_trace_json(path, max_steps);
     return 0;
   } catch (const std::exception& e) {
     set_error(e.what());

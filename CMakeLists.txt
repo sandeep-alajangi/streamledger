@@ -59,6 +59,7 @@ add_library(streamledger_core STATIC
   src/dag/dag_compiler.cpp
   src/lineage/lineage_collector.cpp
   src/lineage/batch_combiner.cpp
+  src/profiler/stall_profiler.cpp
 )
 target_include_directories(streamledger_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -89,6 +90,10 @@ set_target_properties(streamledger_c PROPERTIES
 add_executable(streamledger_lineage_daemon src/lineage/lineage_daemon_main.cpp)
 target_link_libraries(streamledger_lineage_daemon PRIVATE streamledger_core streamledger_compile_opts)
 
+# Native C++20 benchmark suite
+add_executable(streamledger_bench benchmarks/streamledger_bench.cpp)
+target_link_libraries(streamledger_bench PRIVATE streamledger_core streamledger_compile_opts)
+
 if(STREAMLEDGER_BUILD_TESTS)
   enable_testing()
 
@@ -107,4 +112,8 @@ if(STREAMLEDGER_BUILD_TESTS)
   add_executable(test_lineage tests/test_lineage.cpp)
   target_link_libraries(test_lineage PRIVATE streamledger_core streamledger_c streamledger_compile_opts)
   add_test(NAME test_lineage COMMAND test_lineage)
+
+  add_executable(test_profiler tests/test_profiler.cpp)
+  target_link_libraries(test_profiler PRIVATE streamledger_core streamledger_c streamledger_compile_opts)
+  add_test(NAME test_profiler COMMAND test_profiler)
 endif()

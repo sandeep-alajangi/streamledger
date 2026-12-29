@@ -1,0 +1,190 @@
+{
+  "system": {
+    "os": "macOS-26.5.1-arm64-arm-64bit",
+    "machine": "arm64",
+    "cpu": "Apple M5 Pro",
+    "cpu_cores": 18,
+    "ram_gib": 48.0,
+    "python_version": "3.12.16",
+    "torch_version": "2.16.0",
+    "mps_available": true,
+    "cuda_available": false
+  },
+  "cpp_benchmarks": {
+    "bench1_arrow_ingest": {
+      "total_bytes_processed": 1073741824,
+      "zerocopy_mmap_gbps": 15.066,
+      "buffered_copy_gbps": 6.8619,
+      "speedup_vs_buffered": 2.1956,
+      "pointer_equality_verified": true
+    },
+    "bench2_warm_start_prefetch": {
+      "cold_first_batch_ms": 14.6403,
+      "warm_first_batch_ms": 0.0074,
+      "first_batch_speedup": 1967.3085,
+      "crash_resume_bit_exact": true,
+      "crash_resume_batches_verified": 128
+    },
+    "bench3_dag_fusion": {
+      "tensor_bytes": 33554432,
+      "logical_ops": 5,
+      "physical_ops": 1,
+      "unfused_effective_gbps": 21.1867,
+      "fused_effective_gbps": 73.692,
+      "fused_speedup_vs_unfused": 3.4782,
+      "unfused_peak_intermediate_bytes": 67108864,
+      "unfused_total_allocated_bytes": 134217728,
+      "fused_peak_intermediate_bytes": 0,
+      "fused_total_allocated_bytes": 0,
+      "max_abs_diff": 2.3842e-07
+    },
+    "bench4_lineage_combiner": {
+      "num_raw_events": 10000000,
+      "unique_edges": 10000,
+      "post_phase1_entries": 80000,
+      "uds_iterator_init_rpc_dedup_ratio": 1000.0,
+      "combiner_dedup_ratio": 1000.0,
+      "naive_sort_ms": 418.0115,
+      "three_phase_ms": 16.7086,
+      "phase1_prededup_ms": 15.1172,
+      "phase2_partition_ms": 0.966,
+      "phase3_reduce_ms": 0.6254,
+      "combiner_speedup": 25.0177,
+      "exact_equivalence": true,
+      "merkle_verified": true,
+      "tamper_detected": true
+    }
+  },
+  "python_arrow_ingest": {
+    "total_bytes": 67108864,
+    "streamledger_python_arrow_gbps": 29.7489,
+    "naive_python_reader_gbps": 7.5568,
+    "speedup_vs_naive_python": 3.94,
+    "torch_pointer_equality_verified": true,
+    "checksum_match": true
+  },
+  "python_dag_comparison": {
+    "tensor_shape": [
+      4096,
+      64
+    ],
+    "tensor_bytes": 1048576,
+    "python_map_ms": 48.6853,
+    "cpp_unfused_ms": 0.084,
+    "cpp_fused_ms": 0.0291,
+    "fused_speedup_vs_python_map": 1672.08,
+    "fused_speedup_vs_cpp_unfused": 2.88,
+    "unfused_peak_intermediate_bytes": 2097152,
+    "unfused_total_allocated_bytes": 4194304,
+    "fused_peak_intermediate_bytes": 0,
+    "fused_total_allocated_bytes": 0,
+    "max_abs_diff_vs_python": 2.384185791015625e-07
+  },
+  "pytorch_training_and_profiler": {
+    "device": "mps",
+    "batch_size": 256,
+    "feature_dim": 256,
+    "model_hidden_dim": 1024,
+    "steps_measured": 80,
+    "pytorch_dataloader_nw0_steps_per_sec": 235.07,
+    "pytorch_dataloader_nw4_first_batch_ms": 525.1,
+    "pytorch_dataloader_nw4_cold_steps_per_sec": 104.55,
+    "pytorch_dataloader_nw4_steady_steps_per_sec": 337.22,
+    "streamledger_steps_per_sec": 402.56,
+    "speedup_vs_pytorch_nw0": 1.71,
+    "speedup_vs_pytorch_nw4_steady": 1.19,
+    "speedup_vs_pytorch_nw4_cold": 3.85,
+    "perfetto_trace_path": "benchmarks/results/streamledger_trace.json",
+    "perfetto_trace_bytes": 43457,
+    "profiler_healthy_run": {
+      "num_steps": 80,
+      "dominant_cause": "DEVICE_COMPUTE",
+      "accelerator_utilization_pct": 82.6593,
+      "exposed_input_stall_pct": 17.3407,
+      "steps_per_sec": 403.5905,
+      "step_counts": {
+        "DEVICE_COMPUTE": 80,
+        "STORAGE_IO": 0,
+        "CPU_PREPROC": 0,
+        "H2D_COPY": 0
+      },
+      "stage_mean_ms": {
+        "worker_io": 0.0136,
+        "worker_preproc": 0.0401,
+        "queue_wait": 0.0376,
+        "h2d_copy": 0.3921,
+        "device_compute": 2.0481,
+        "step_total": 2.4778
+      },
+      "stage_p95_ms": {
+        "queue_wait": 0.0658,
+        "h2d_copy": 0.4864,
+        "device_compute": 2.6154,
+        "step_total": 3.1228
+      },
+      "recommendation": "Pipeline healthy: accelerator is compute-bound with input latency hidden."
+    },
+    "profiler_injected_storage_io_stall": {
+      "num_steps": 15,
+      "dominant_cause": "STORAGE_IO",
+      "accelerator_utilization_pct": 17.1901,
+      "exposed_input_stall_pct": 82.8099,
+      "steps_per_sec": 64.2502,
+      "step_counts": {
+        "DEVICE_COMPUTE": 0,
+        "STORAGE_IO": 15,
+        "CPU_PREPROC": 0,
+        "H2D_COPY": 0
+      },
+      "stage_mean_ms": {
+        "worker_io": 15.0315,
+        "worker_preproc": 0.0658,
+        "queue_wait": 11.8534,
+        "h2d_copy": 1.0353,
+        "device_compute": 2.6755,
+        "step_total": 15.5642
+      },
+      "stage_p95_ms": {
+        "queue_wait": 12.743,
+        "h2d_copy": 1.6004,
+        "device_compute": 4.1541,
+        "step_total": 17.175
+      },
+      "recommendation": "Storage I/O bottleneck: enable warm_start=true, increase prefetch_depth per Little's Law (depth >= lambda * W_io), and co-locate packed SLSHARD files."
+    },
+    "profiler_injected_cpu_preproc_stall": {
+      "num_steps": 15,
+      "dominant_cause": "CPU_PREPROC",
+      "accelerator_utilization_pct": 20.8533,
+      "exposed_input_stall_pct": 79.1467,
+      "steps_per_sec": 59.4874,
+      "step_counts": {
+        "DEVICE_COMPUTE": 0,
+        "STORAGE_IO": 0,
+        "CPU_PREPROC": 15,
+        "H2D_COPY": 0
+      },
+      "stage_mean_ms": {
+        "worker_io": 0.0126,
+        "worker_preproc": 12.1838,
+        "queue_wait": 12.2598,
+        "h2d_copy": 1.045,
+        "device_compute": 3.5055,
+        "step_total": 16.8103
+      },
+      "stage_p95_ms": {
+        "queue_wait": 15.2202,
+        "h2d_copy": 1.6038,
+        "device_compute": 5.6528,
+        "step_total": 20.9967
+      },
+      "recommendation": "CPU preprocessing bottleneck: compile transforms into native C++20 Map-Fused DAGs outside the Python GIL and increase C++ worker threads."
+    },
+    "stall_attribution_accuracy": {
+      "healthy_detected_cause": "DEVICE_COMPUTE",
+      "healthy_detected_device_compute": true,
+      "injected_storage_io_detected": true,
+      "injected_cpu_preproc_detected": true
+    }
+  }
+}
