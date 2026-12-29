@@ -134,22 +134,24 @@ def main() -> None:
     torch.cuda.synchronize(device)
 
     h2d_stream = torch.cuda.Stream(device=device)
-    profiler = StallProfiler(f"cuda_rank{rank}")
 
     t_wall0 = time.perf_counter()
     completed = 0
-    with StreamLedgerLoader(
-        shard_paths=shard_paths,
-        batch_size=args.batch_size,
-        num_workers=args.workers,
-        prefetch_depth=args.prefetch_depth,
-        warm_start=True,
-        shuffle_shards=True,
-        rank=rank,
-        world_size=world_size,
-        dag=dag,
-        enable_fusion=True,
-    ) as loader:
+    with (
+        StreamLedgerLoader(
+            shard_paths=shard_paths,
+            batch_size=args.batch_size,
+            num_workers=args.workers,
+            prefetch_depth=args.prefetch_depth,
+            warm_start=True,
+            shuffle_shards=True,
+            rank=rank,
+            world_size=world_size,
+            dag=dag,
+            enable_fusion=True,
+        ) as loader,
+        StallProfiler(f"cuda_rank{rank}") as profiler,
+    ):
         for step_idx in range(args.steps):
             step_start_ns = time.perf_counter_ns()
             t_w0 = time.perf_counter_ns()
@@ -164,13 +166,16 @@ def main() -> None:
             ev_comp_start = torch.cuda.Event(enable_timing=True)
             ev_comp_end = torch.cuda.Event(enable_timing=True)
 
+            compute_stream = torch.cuda.current_stream(device)
             with torch.cuda.stream(h2d_stream):
                 ev_h2d_start.record(h2d_stream)
                 x_dev = x_cpu.pin_memory().to(device, non_blocking=True)
                 y_dev = y_cpu.pin_memory().to(device, non_blocking=True)
                 ev_h2d_end.record(h2d_stream)
 
-            torch.cuda.current_stream(device).wait_stream(h2d_stream)
+            compute_stream.wait_stream(h2d_stream)
+            x_dev.record_stream(compute_stream)
+            y_dev.record_stream(compute_stream)
             ev_comp_start.record()
             opt.zero_grad(set_to_none=True)
             loss = loss_fn(model(x_dev), y_dev)
@@ -194,23 +199,23 @@ def main() -> None:
             )
             completed += 1
 
-    wall_sec = time.perf_counter() - t_wall0
-    report = profiler.report()
+        wall_sec = time.perf_counter() - t_wall0
+        report = profiler.report()
 
-    if rank == 0:
-        profiler.write_chrome_trace(args.trace_out, max_steps=100)
-        summary = {
-            "gpu_name": torch.cuda.get_device_name(device),
-            "world_size": world_size,
-            "steps": completed,
-            "batch_size_per_rank": args.batch_size,
-            "aggregate_samples_per_sec": round(
-                (completed * args.batch_size * world_size) / max(wall_sec, 1e-6), 2
-            ),
-            "steps_per_sec": round(completed / max(wall_sec, 1e-6), 2),
-            "stall_report": report,
-        }
-        print(json.dumps(summary, indent=2))
+        if rank == 0:
+            profiler.write_chrome_trace(args.trace_out, max_steps=100)
+            summary = {
+                "gpu_name": torch.cuda.get_device_name(device),
+                "world_size": world_size,
+                "steps": completed,
+                "batch_size_per_rank": args.batch_size,
+                "aggregate_samples_per_sec": round(
+                    (completed * args.batch_size * world_size) / max(wall_sec, 1e-6), 2
+                ),
+                "steps_per_sec": round(completed / max(wall_sec, 1e-6), 2),
+                "stall_report": report,
+            }
+            print(json.dumps(summary, indent=2))
 
     if world_size > 1:
         torch.distributed.destroy_process_group()

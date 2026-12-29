@@ -280,6 +280,60 @@ std::string LineageGraph::to_json() const {
   return oss.str();
 }
 
+std::string LineageGraph::to_detailed_json(bool include_proofs) const {
+  std::ostringstream oss;
+  oss << "{\n"
+      << "  \"job_id\": \"" << json_escape(job_id) << "\",\n"
+      << "  \"dispatcher_id\": \"" << json_escape(dispatcher_id) << "\",\n"
+      << "  \"dataset_id\": \"" << json_escape(dataset_id) << "\",\n"
+      << "  \"num_shards\": " << shards.size() << ",\n"
+      << "  \"dataset_merkle_root\": \"" << json_escape(dataset_merkle_root) << "\",\n"
+      << "  \"dag_logical_hash\": \"" << json_escape(dag_logical_hash) << "\",\n"
+      << "  \"dag_physical_hash\": \"" << json_escape(dag_physical_hash) << "\",\n"
+      << "  \"dag_node_hash\": \"" << json_escape(dag_node_hash) << "\",\n"
+      << "  \"checkpoint_id\": \"" << json_escape(checkpoint_id) << "\",\n"
+      << "  \"checkpoint_payload_hash\": \"" << json_escape(checkpoint_payload_hash) << "\",\n"
+      << "  \"checkpoint_batches_consumed\": " << checkpoint_batches_consumed << ",\n"
+      << "  \"graph_root_hash\": \"" << json_escape(graph_root_hash) << "\",\n"
+      << "  \"shards\": [";
+  for (size_t i = 0; i < shards.size(); ++i) {
+    if (i > 0) oss << ",";
+    const auto& s = shards[i];
+    const std::string leaf =
+        (i < shard_leaf_hashes.size()) ? shard_leaf_hashes[i]
+                                       : MerkleLineage::compute_shard_leaf_hash(s);
+    oss << "\n    {\"shard_id\": \"" << json_escape(s.shard_id)
+        << "\", \"num_records\": " << s.num_records
+        << ", \"content_crc32\": " << s.content_crc32
+        << ", \"leaf_hash\": \"" << json_escape(leaf) << "\"}";
+  }
+  oss << (shards.empty() ? "],\n" : "\n  ],\n");
+  oss << "  \"merkle_proofs\": [";
+  if (include_proofs && !shard_leaf_hashes.empty()) {
+    for (size_t i = 0; i < shard_leaf_hashes.size(); ++i) {
+      if (i > 0) oss << ",";
+      const auto proof = MerkleLineage::generate_proof(shard_leaf_hashes, i);
+      const std::string sid = (i < shards.size()) ? shards[i].shard_id : "";
+      oss << "\n    {\"shard_id\": \"" << json_escape(sid)
+          << "\", \"leaf_index\": " << proof.leaf_index
+          << ", \"leaf_hash\": \"" << json_escape(proof.leaf_hash)
+          << "\", \"steps\": [";
+      for (size_t j = 0; j < proof.steps.size(); ++j) {
+        if (j > 0) oss << ", ";
+        oss << "{\"sibling_hash\": \"" << json_escape(proof.steps[j].sibling_hash)
+            << "\", \"sibling_is_left\": "
+            << (proof.steps[j].sibling_is_left ? "true" : "false") << "}";
+      }
+      oss << "]}";
+    }
+    oss << "\n  ]\n";
+  } else {
+    oss << "]\n";
+  }
+  oss << "}";
+  return oss.str();
+}
+
 std::string MerkleLineage::compute_shard_leaf_hash(const ShardManifest& shard) {
   Sha256 h;
   h.update("SHARD");

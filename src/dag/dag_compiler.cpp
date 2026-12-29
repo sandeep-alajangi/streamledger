@@ -543,7 +543,7 @@ void execute_single_op_array(const DagOp& op,
         for (uint32_t c = 0; c < feature_dim; ++c) {
           sum_sq = std::fmaf(row_in[c], row_in[c], sum_sq);
         }
-        const float denom = std::max(std::sqrtf(sum_sq), eps);
+        const float denom = std::max(std::sqrt(sum_sq), eps);
         const float inv = 1.0F / denom;
         for (uint32_t c = 0; c < feature_dim; ++c) {
           row_out[c] = row_in[c] * inv;

@@ -9,6 +9,8 @@
 #include <utility>
 #include <vector>
 
+#include "streamledger/io_uring_reader.hpp"
+
 namespace streamledger {
 
 namespace {
@@ -395,6 +397,7 @@ std::shared_ptr<MmapShardReader> PrefetchEngine::get_or_open_shard(
 
 void PrefetchEngine::worker_loop(size_t /*worker_id*/) {
   std::vector<std::shared_ptr<MmapShardReader>> local_cache(assigned_shards_.size());
+  std::vector<std::unique_ptr<IoUringShardReader>> local_uring_cache(assigned_shards_.size());
 
   try {
     for (;;) {
@@ -436,7 +439,7 @@ void PrefetchEngine::worker_loop(size_t /*worker_id*/) {
         return;
       }
 
-      // Produce zero-copy Arrow batch from mmap shard.
+      // Produce Arrow batch from configured storage I/O backend.
       PrefetchedBatch batch;
       batch.global_batch_id = task.global_batch_id;
       batch.shard_index = task.plan_shard_index;
@@ -450,9 +453,26 @@ void PrefetchEngine::worker_loop(size_t /*worker_id*/) {
             std::chrono::microseconds(config_.simulated_io_delay_us));
       }
 
-      auto reader = get_or_open_shard(task.plan_shard_index, local_cache);
-      reader->export_batch_arrow(
-          task.start_row, task.count, batch.array.get(), batch.schema.get());
+      if (config_.io_backend == IoBackend::kMmap) {
+        auto reader = get_or_open_shard(task.plan_shard_index, local_cache);
+        reader->export_batch_arrow(
+            task.start_row, task.count, batch.array.get(), batch.schema.get());
+      } else {
+        auto& ureader = local_uring_cache[static_cast<size_t>(task.plan_shard_index)];
+        if (!ureader) {
+          const IoUringMode mode = (config_.io_backend == IoBackend::kPosixPread)
+                                       ? IoUringMode::kPosixPread
+                                       : IoUringMode::kAuto;
+          ureader = IoUringShardReader::open(
+              assigned_shards_[static_cast<size_t>(task.plan_shard_index)],
+              config_.verify_crc,
+              config_.use_direct_io,
+              config_.io_uring_queue_depth,
+              mode);
+        }
+        ureader->export_batch_arrow(
+            task.start_row, task.count, batch.array.get(), batch.schema.get());
+      }
       batch.io_ready_ns = now_steady_ns();
 
       if (config_.transform_hook) {

@@ -196,6 +196,60 @@ SL_API int sl_profiler_write_trace(const SLStallProfiler* profiler,
                                    const char* path,
                                    size_t max_steps);
 
+/// Returns 1 if native Linux io_uring syscalls are permitted on this kernel, 0 otherwise.
+SL_API int sl_io_uring_available(void);
+
+/// Creates a warm-start PrefetchEngine with explicit I/O backend selection:
+///   io_backend: 0 = mmap (default), 1 = Linux io_uring direct-I/O (auto-fallback), 2 = POSIX pread.
+SL_API SLPrefetchEngine* sl_prefetch_create_with_backend(
+    const char* const* shard_paths,
+    size_t num_shards,
+    uint64_t batch_size,
+    size_t num_workers,
+    size_t prefetch_depth,
+    int warm_start,
+    int shuffle_shards,
+    uint64_t epoch,
+    uint64_t seed,
+    uint32_t rank,
+    uint32_t world_size,
+    uint64_t simulated_io_delay_us,
+    const char* resume_checkpoint_json,
+    const char* dag_json,
+    int enable_fusion,
+    uint32_t io_backend,
+    int use_direct_io,
+    uint32_t io_uring_queue_depth);
+
+/// Inspects an incoming Arrow C Data Interface RecordBatch ("features": FixedSizeList<f32, D>,
+/// "labels": Int64) and returns the exact effective virtual addresses C++ reads (accounting
+/// for slice offsets). Used to prove zero-copy provenance from Parquet column chunks into C++.
+SL_API int sl_arrow_inspect_batch_ptrs(const struct ArrowArray* in_batch,
+                                       const struct ArrowSchema* in_schema,
+                                       uintptr_t* out_feat_ptr,
+                                       uintptr_t* out_lbl_ptr,
+                                       uint64_t* out_num_rows,
+                                       uint32_t* out_feature_dim);
+
+/// Builds a cryptographic Merkle LineageGraph in C++ and writes its detailed JSON
+/// (including sorted shards, leaf hashes, and O(log S) Merkle proofs) into `out_buf`.
+/// Returns required byte length (excluding NUL), or -1 on error.
+SL_API int64_t sl_lineage_build_graph_json(const char* job_id,
+                                           const char* dispatcher_id,
+                                           const char* dataset_id,
+                                           const char* const* shard_ids,
+                                           const uint64_t* shard_num_records,
+                                           const uint32_t* shard_crc32s,
+                                           size_t num_shards,
+                                           const char* dag_logical_hash,
+                                           const char* dag_physical_hash,
+                                           const char* checkpoint_id,
+                                           const char* checkpoint_payload_hash,
+                                           uint64_t checkpoint_batches_consumed,
+                                           int include_proofs,
+                                           char* out_buf,
+                                           size_t buf_size);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

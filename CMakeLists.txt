@@ -54,6 +54,7 @@ endif()
 add_library(streamledger_core STATIC
   src/readers/arrow_c_abi.cpp
   src/readers/shard_reader.cpp
+  src/readers/io_uring_reader.cpp
   src/prefetch/prefetch_engine.cpp
   src/dag/sha256.cpp
   src/dag/dag_compiler.cpp
@@ -97,12 +98,19 @@ target_link_libraries(streamledger_bench PRIVATE streamledger_core streamledger_
 add_executable(streamledger_scale_bench benchmarks/scale_stress_bench.cpp)
 target_link_libraries(streamledger_scale_bench PRIVATE streamledger_core streamledger_compile_opts)
 
+add_executable(streamledger_io_uring_bench benchmarks/io_uring_bench.cpp)
+target_link_libraries(streamledger_io_uring_bench PRIVATE streamledger_core streamledger_compile_opts)
+
 if(STREAMLEDGER_BUILD_TESTS)
   enable_testing()
 
   add_executable(test_readers tests/test_readers.cpp)
   target_link_libraries(test_readers PRIVATE streamledger_core streamledger_c streamledger_compile_opts)
   add_test(NAME test_readers COMMAND test_readers)
+
+  add_executable(test_io_uring tests/test_io_uring.cpp)
+  target_link_libraries(test_io_uring PRIVATE streamledger_core streamledger_c streamledger_compile_opts)
+  add_test(NAME test_io_uring COMMAND test_io_uring)
 
   add_executable(test_prefetch tests/test_prefetch.cpp)
   target_link_libraries(test_prefetch PRIVATE streamledger_core streamledger_c streamledger_compile_opts)

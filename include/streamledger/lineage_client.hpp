@@ -116,8 +116,13 @@ struct LineageGraph {
   uint64_t checkpoint_batches_consumed{0};
   std::string graph_root_hash;
 
-  /// Exports a human-auditable JSON representation of the lineage graph.
+  /// Exports a human-auditable JSON summary of the lineage graph.
   std::string to_json() const;
+
+  /// Exports a full relational JSON payload including sorted `shards`,
+  /// `shard_leaf_hashes`, and optional O(log S) `merkle_proofs` suitable for
+  /// direct ingestion into DuckDB SQL (`streamledger.lineage_sql`).
+  std::string to_detailed_json(bool include_proofs = true) const;
 };
 
 class MerkleLineage {

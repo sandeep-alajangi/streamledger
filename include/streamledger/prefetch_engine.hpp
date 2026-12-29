@@ -153,6 +153,13 @@ struct PrefetchedBatch {
   arrow::ScopedArrowSchema schema;
 };
 
+/// Storage I/O backend used by background PrefetchEngine worker threads.
+enum class IoBackend : uint32_t {
+  kMmap = 0,          // Zero-copy POSIX mmap (default)
+  kIoUringDirect = 1, // Linux io_uring batched O_DIRECT async reads (auto-fallback to pread)
+  kPosixPread = 2,    // POSIX pread fallback
+};
+
 /// Configuration for the C++20 warm-start PrefetchEngine.
 ///
 /// Queueing bound (Little's Law):
@@ -171,6 +178,11 @@ struct PrefetchConfig {
   uint64_t seed{42};
   uint32_t rank{0};
   uint32_t world_size{1};
+
+  /// Storage I/O backend for background workers (default: zero-copy mmap).
+  IoBackend io_backend{IoBackend::kMmap};
+  bool use_direct_io{true};
+  uint32_t io_uring_queue_depth{32};
 
   /// Optional artificial I/O latency per batch (microseconds) for deterministic
   /// cold-vs-warm latency testing and stall-injection experiments.

@@ -187,3 +187,49 @@ PYTHONPATH=python python cloud/run_gpu_bench.py --steps 200 --batch-size 512
 # 4x GPU DistributedDataParallel (zero-coordinator deterministic sharding)
 PYTHONPATH=python torchrun --nproc_per_node=4 cloud/run_gpu_bench.py --steps 200 --batch-size 512
 ```
+
+*(Script audited and verified for syntax, clean no-CUDA exit, context-managed `StallProfiler`, and multi-stream `record_stream()` safety; live CUDA execution requires an NVIDIA GPU host.)*
+
+---
+
+## 9. Roadmap Extensions Benchmark Suite (Linux 6.18 x86_64 · 4-core Intel Xeon)
+
+> **Hardware Profile Separation**: Sections 1–7 above were measured on **Apple M5 Pro (`arm64`, 18 cores, 48 GiB)**. All numbers in this section were measured natively on **Linux 6.18.65 x86_64 · 4-core Intel Xeon @ 2.30 GHz (AVX2/FMA) · 15 GiB RAM** (GCC 13.3.0 `-O3 -march=native`, Python 3.12.16, PyArrow 27.0.0, DuckDB 2.0.1, PyTorch 2.16.0 CPU) and persisted verbatim in [`benchmarks/results/extensions_x86_64.json`](../benchmarks/results/extensions_x86_64.json).
+
+**Linux x86_64 Verification Matrix**: `debug-asan` (**6/6**), `debug-tsan` (**6/6**), `release-native` (**6/6**), `pytest` (**15/15**), 0 compiler warnings, 0 pytest warnings.
+
+### 9.1 Extension #2a — Apache Parquet Zero-Copy Column-Chunk Adapter (`64 MiB`: 4 Shards × 16,384 × 256 `float32`, `row_group_size=4096`, `batch_size=512`)
+
+| Pipeline Mode | Throughput (GB/s) | Wall Time (ms) | Speedup vs Naive | Pointer Provenance / Notes |
+| :--- | ---: | ---: | ---: | :--- |
+| Naive Parquet `read_table` + copy + `torch.tensor` | `0.0172 GB/s` | `3,895.0 ms` | `1.00×` | Copies every batch into Python/NumPy/Torch |
+| **StreamLedger `ParquetColumnChunkReader` (Arrow C ABI → Torch)** | **`0.1818 GB/s`** | **`369.2 ms`** | **`10.55×`** | **Verified exact `PyArrow ptr == C++ ptr == NumPy ptr == Torch ptr`** |
+| **StreamLedger `ParquetPrefetchIterator` (4W, warm-start, 5-stage C++20 Fused DAG)** | **`0.1103 GB/s`** | **`608.2 ms`** | **`6.41×`** | Single-flight RG cache, `15.1 ms` step-0 wait, resumable JSON checkpoints |
+
+### 9.2 Extension #2b — Linux `io_uring` Async Direct-I/O Backend (Native Linux 6.18 + `O_DIRECT` Active)
+
+`IoUringAsyncReader::probe_kernel_support()` verified native Linux 6.18 `io_uring` kernel support (`direct_io_active: true`, no seccomp fallback; all checksums bit-exact):
+
+| Benchmark Workload (`O_DIRECT`, 4 KiB-aligned zero-bounce) | POSIX `pread` (`O_DIRECT`) | **Native Linux `io_uring` (QD=32)** | Speedup | Syscall Reduction |
+| :--- | ---: | ---: | ---: | ---: |
+| **4 KiB Strided Random Read (`32 MiB`, 8,192 ops)** | `1,370 IOPS` (`0.0056 GB/s`, `5,979 ms`, `8,192` syscalls) | **`7,737 IOPS`** (`0.0317 GB/s`, `1,059 ms`, **`256` syscalls**) | **`5.65×`** | **`32.0×`** |
+| **64 KiB Chunked Read (`128 MiB`, 2,048 ops)** | `67.8 MB/s` (`1,980 ms`, `2,048` syscalls) | **`308.7 MB/s`** (`434.8 ms`, **`64` syscalls**) | **`4.55×`** | **`32.0×`** |
+
+**4-Worker `PrefetchEngine` + 5-Stage Map-Fused DAG (`128 MiB`, 4 × 32 MiB `SLSHARD1`, 256 batches)**:
+- Zero-copy `mmap` (warm page cache): **`5.869 GB/s`** (`22.9 ms`)
+- POSIX `pread` (`O_DIRECT`, 4 workers): **`0.751 GB/s`** (`178.7 ms`)
+- Native `io_uring` (`O_DIRECT`, 4 workers, 2 SQEs/batch): **`0.209 GB/s`** (`641.8 ms`)
+- *Honest systems takeaway*: Batched `io_uring` delivers **4.55×–5.65×** throughput gains and **32×** syscall reduction at high queue depths (`QD=32`, ideal for cold NVMe random/chunked scans), whereas small `QD=2` unaligned `O_DIRECT` slices over warm datasets remain faster via zero-copy `mmap`.
+
+### 9.3 Extension #2c — DuckDB SQL Query Bindings over Exported Merkle Lineage Graphs
+
+Catalog scale: **100 training runs × 64 shards = 6,400 shard manifests + 6,400 O(log S) Merkle inclusion proofs** built via C++20 `sl_lineage_build_graph_json` and loaded into DuckDB 2.0.1 via zero-copy PyArrow Table bulk ingestion:
+
+| Operation / SQL Query | Measured Latency (ms) | Verification / Result |
+| :--- | ---: | :--- |
+| C++20 Merkle Graph Construction (100 runs, 6,400 proofs) | `1,610.2 ms` | Bit-exact parity between C++ `MerkleLineage` & Python UDFs |
+| DuckDB Bulk Arrow Table Ingestion (6,400 manifests + 6,400 proofs) | **`421.6 ms`** | Zero-copy Arrow `INSERT SELECT` across 4 normalized tables |
+| `dataset_to_runs_provenance("corpus_v0")` | **`15.1 ms`** | 20 runs traced with aggregated shard counts & Merkle roots |
+| `shard_blast_radius("shard_00_0007")` (incl. live `sl_verify_merkle_proof` UDF) | **`13.3 ms`** | 20 affected downstream runs & checkpoints identified |
+| `dag_skew_audit()` | **`7.85 ms`** | Automatically flags dataset groups with >1 distinct DAG hash |
+| `verify_all_runs_sql()` (Full Cryptographic Audit: 6,400 leaves + 6,400 proofs + 100 roots) | **`481.6 ms`** | `100/100` clean verified; single-bit CRC32 tamper caught on exact job (`train_job_0042`) |

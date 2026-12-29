@@ -252,6 +252,60 @@ def get_lib() -> ctypes.CDLL:
     ]
     lib.sl_prefetch_create_with_dag.restype = ctypes.c_void_p
 
+    lib.sl_io_uring_available.argtypes = []
+    lib.sl_io_uring_available.restype = ctypes.c_int
+
+    lib.sl_prefetch_create_with_backend.argtypes = [
+        ctypes.POINTER(ctypes.c_char_p),
+        ctypes.c_size_t,
+        ctypes.c_uint64,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint64,
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_uint32,
+        ctypes.c_int,
+        ctypes.c_uint32,
+    ]
+    lib.sl_prefetch_create_with_backend.restype = ctypes.c_void_p
+
+    lib.sl_arrow_inspect_batch_ptrs.argtypes = [
+        ctypes.POINTER(ArrowArray),
+        ctypes.POINTER(ArrowSchema),
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    lib.sl_arrow_inspect_batch_ptrs.restype = ctypes.c_int
+
+    lib.sl_lineage_build_graph_json.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_char_p),
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.c_size_t,
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.c_uint64,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+    ]
+    lib.sl_lineage_build_graph_json.restype = ctypes.c_int64
+
     _LIB = lib
     return _LIB
 
@@ -267,6 +321,91 @@ def live_arrow_buffers() -> int:
 
 def live_arrow_schemas() -> int:
     return int(get_lib().sl_live_arrow_schemas())
+
+
+def io_uring_available() -> bool:
+    """Returns True if native Linux io_uring syscalls are permitted on this host."""
+    return bool(get_lib().sl_io_uring_available())
+
+
+def inspect_arrow_batch_ptrs(batch: pa.RecordBatch) -> Tuple[int, int, int, int]:
+    """Exports `batch` across the Arrow C ABI into C++ and returns
+    `(features_ptr, labels_ptr, num_rows, feature_dim)` as seen by C++."""
+    lib = get_lib()
+    in_array = ArrowArray()
+    in_schema = ArrowSchema()
+    batch._export_to_c(ctypes.addressof(in_array), ctypes.addressof(in_schema))
+
+    feat_ptr = ctypes.c_uint64(0)
+    lbl_ptr = ctypes.c_uint64(0)
+    num_rows = ctypes.c_uint64(0)
+    feat_dim = ctypes.c_uint32(0)
+    try:
+        rc = lib.sl_arrow_inspect_batch_ptrs(
+            ctypes.byref(in_array),
+            ctypes.byref(in_schema),
+            ctypes.byref(feat_ptr),
+            ctypes.byref(lbl_ptr),
+            ctypes.byref(num_rows),
+            ctypes.byref(feat_dim),
+        )
+        if rc != 0:
+            raise RuntimeError(_last_error(lib))
+    finally:
+        if in_array.release:
+            ctypes.CFUNCTYPE(None, ctypes.POINTER(ArrowArray))(in_array.release)(
+                ctypes.byref(in_array)
+            )
+        if in_schema.release:
+            ctypes.CFUNCTYPE(None, ctypes.POINTER(ArrowSchema))(in_schema.release)(
+                ctypes.byref(in_schema)
+            )
+    return int(feat_ptr.value), int(lbl_ptr.value), int(num_rows.value), int(feat_dim.value)
+
+
+def build_cpp_lineage_graph_json(
+    job_id: str,
+    dispatcher_id: str,
+    dataset_id: str,
+    shards: Sequence[Tuple[str, int, int]],
+    dag_logical_hash: str,
+    dag_physical_hash: str,
+    checkpoint_id: str,
+    checkpoint_payload_hash: str,
+    checkpoint_batches_consumed: int,
+    include_proofs: bool = True,
+) -> str:
+    """Builds a cryptographic Merkle LineageGraph in C++20 and returns its detailed JSON."""
+    lib = get_lib()
+    n = len(shards)
+    s_ids_bytes = [s[0].encode("utf-8") for s in shards]
+    c_sids = (ctypes.c_char_p * n)(*s_ids_bytes) if n > 0 else None
+    c_recs = (ctypes.c_uint64 * n)(*[int(s[1]) for s in shards]) if n > 0 else None
+    c_crcs = (ctypes.c_uint32 * n)(*[int(s[2]) & 0xFFFFFFFF for s in shards]) if n > 0 else None
+
+    args = (
+        job_id.encode("utf-8"),
+        dispatcher_id.encode("utf-8"),
+        dataset_id.encode("utf-8"),
+        c_sids,
+        c_recs,
+        c_crcs,
+        ctypes.c_size_t(n),
+        dag_logical_hash.encode("utf-8"),
+        dag_physical_hash.encode("utf-8"),
+        checkpoint_id.encode("utf-8"),
+        checkpoint_payload_hash.encode("utf-8"),
+        ctypes.c_uint64(checkpoint_batches_consumed),
+        ctypes.c_int(1 if include_proofs else 0),
+    )
+    needed = int(lib.sl_lineage_build_graph_json(*args, None, ctypes.c_size_t(0)))
+    if needed < 0:
+        raise RuntimeError(f"sl_lineage_build_graph_json failed: {_last_error(lib)}")
+    buf = ctypes.create_string_buffer(needed + 1)
+    rc = int(lib.sl_lineage_build_graph_json(*args, buf, ctypes.c_size_t(needed + 1)))
+    if rc < 0:
+        raise RuntimeError(f"sl_lineage_build_graph_json failed: {_last_error(lib)}")
+    return buf.value.decode("utf-8")
 
 
 def write_float32_shard(
@@ -505,9 +644,17 @@ class PrefetchIterator:
         resume_checkpoint_json: Optional[str] = None,
         dag_json: Optional[str] = None,
         enable_fusion: bool = True,
+        io_backend: str = "mmap",
+        use_direct_io: bool = True,
+        io_uring_queue_depth: int = 32,
     ) -> None:
         self._handle = None
         self._lib = get_lib()
+        backend_map = {"mmap": 0, "io_uring_direct": 1, "posix_pread": 2}
+        if io_backend not in backend_map:
+            raise ValueError(f"Unsupported io_backend '{io_backend}', expected one of {list(backend_map)}")
+        backend_code = backend_map[io_backend]
+
         encoded: List[bytes] = [str(p).encode("utf-8") for p in shard_paths]
         c_paths = (ctypes.c_char_p * len(encoded))(*encoded)
         ckpt_bytes = (
@@ -515,7 +662,29 @@ class PrefetchIterator:
             if resume_checkpoint_json is not None
             else None
         )
-        if dag_json is not None:
+        dag_bytes = dag_json.encode("utf-8") if dag_json is not None else None
+        if backend_code != 0:
+            self._handle = self._lib.sl_prefetch_create_with_backend(
+                c_paths,
+                ctypes.c_size_t(len(encoded)),
+                ctypes.c_uint64(batch_size),
+                ctypes.c_size_t(num_workers),
+                ctypes.c_size_t(prefetch_depth),
+                ctypes.c_int(1 if warm_start else 0),
+                ctypes.c_int(1 if shuffle_shards else 0),
+                ctypes.c_uint64(epoch),
+                ctypes.c_uint64(seed),
+                ctypes.c_uint32(rank),
+                ctypes.c_uint32(world_size),
+                ctypes.c_uint64(simulated_io_delay_us),
+                ckpt_bytes,
+                dag_bytes,
+                ctypes.c_int(1 if enable_fusion else 0),
+                ctypes.c_uint32(backend_code),
+                ctypes.c_int(1 if use_direct_io else 0),
+                ctypes.c_uint32(io_uring_queue_depth),
+            )
+        elif dag_bytes is not None:
             self._handle = self._lib.sl_prefetch_create_with_dag(
                 c_paths,
                 ctypes.c_size_t(len(encoded)),
@@ -530,7 +699,7 @@ class PrefetchIterator:
                 ctypes.c_uint32(world_size),
                 ctypes.c_uint64(simulated_io_delay_us),
                 ckpt_bytes,
-                dag_json.encode("utf-8"),
+                dag_bytes,
                 ctypes.c_int(1 if enable_fusion else 0),
             )
         else:

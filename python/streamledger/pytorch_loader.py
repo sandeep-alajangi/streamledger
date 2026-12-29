@@ -39,6 +39,9 @@ class StreamLedgerLoader:
         enable_fusion: bool = True,
         simulated_io_delay_us: int = 0,
         resume_checkpoint_json: Optional[str] = None,
+        io_backend: str = "mmap",
+        use_direct_io: bool = True,
+        io_uring_queue_depth: int = 32,
     ) -> None:
         self._iter = PrefetchIterator(
             shard_paths=shard_paths,
@@ -55,6 +58,9 @@ class StreamLedgerLoader:
             resume_checkpoint_json=resume_checkpoint_json,
             dag_json=dag.to_json() if dag is not None else None,
             enable_fusion=enable_fusion,
+            io_backend=io_backend,
+            use_direct_io=use_direct_io,
+            io_uring_queue_depth=io_uring_queue_depth,
         )
 
     def close(self) -> None:

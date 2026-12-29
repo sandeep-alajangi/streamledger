@@ -10,6 +10,8 @@
 
 #include "streamledger/arrow_c_abi.h"
 #include "streamledger/dag_ir.hpp"
+#include "streamledger/io_uring_reader.hpp"
+#include "streamledger/lineage_client.hpp"
 #include "streamledger/prefetch_engine.hpp"
 #include "streamledger/shard_reader.hpp"
 #include "streamledger/stall_profiler.hpp"
@@ -632,6 +634,210 @@ int sl_profiler_write_trace(const SLStallProfiler* profiler,
     }
     profiler->impl.write_chrome_trace_json(path, max_steps);
     return 0;
+  } catch (const std::exception& e) {
+    set_error(e.what());
+    return -1;
+  }
+}
+
+int sl_io_uring_available(void) {
+  return streamledger::IoUringAsyncReader::probe_kernel_support().supported ? 1 : 0;
+}
+
+SLPrefetchEngine* sl_prefetch_create_with_backend(const char* const* shard_paths,
+                                                  size_t num_shards,
+                                                  uint64_t batch_size,
+                                                  size_t num_workers,
+                                                  size_t prefetch_depth,
+                                                  int warm_start,
+                                                  int shuffle_shards,
+                                                  uint64_t epoch,
+                                                  uint64_t seed,
+                                                  uint32_t rank,
+                                                  uint32_t world_size,
+                                                  uint64_t simulated_io_delay_us,
+                                                  const char* resume_checkpoint_json,
+                                                  const char* dag_json,
+                                                  int enable_fusion,
+                                                  uint32_t io_backend,
+                                                  int use_direct_io,
+                                                  uint32_t io_uring_queue_depth) {
+  clear_error();
+  try {
+    if (shard_paths == nullptr || num_shards == 0) {
+      set_error("shard_paths must be non-empty");
+      return nullptr;
+    }
+    streamledger::PrefetchConfig cfg;
+    cfg.shard_paths.reserve(num_shards);
+    for (size_t i = 0; i < num_shards; ++i) {
+      if (shard_paths[i] == nullptr) {
+        set_error("shard_paths contains null entry");
+        return nullptr;
+      }
+      cfg.shard_paths.emplace_back(shard_paths[i]);
+    }
+    cfg.batch_size = batch_size;
+    cfg.num_workers = num_workers;
+    cfg.prefetch_depth = prefetch_depth;
+    cfg.warm_start = (warm_start != 0);
+    cfg.shuffle_shards = (shuffle_shards != 0);
+    cfg.epoch = epoch;
+    cfg.seed = seed;
+    cfg.rank = rank;
+    cfg.world_size = world_size;
+    cfg.simulated_io_delay_us = simulated_io_delay_us;
+    if (io_backend == 1) {
+      cfg.io_backend = streamledger::IoBackend::kIoUringDirect;
+    } else if (io_backend == 2) {
+      cfg.io_backend = streamledger::IoBackend::kPosixPread;
+    } else {
+      cfg.io_backend = streamledger::IoBackend::kMmap;
+    }
+    cfg.use_direct_io = (use_direct_io != 0);
+    cfg.io_uring_queue_depth = io_uring_queue_depth > 0 ? io_uring_queue_depth : 32;
+
+    if (dag_json != nullptr && dag_json[0] != '\0') {
+      auto graph = streamledger::DagGraph::from_json(dag_json);
+      auto compiled = std::make_shared<streamledger::CompiledDag>(
+          streamledger::DagCompiler::compile(graph, enable_fusion != 0));
+      const bool use_fused = (enable_fusion != 0);
+      cfg.transform_hook = [compiled, use_fused](streamledger::PrefetchedBatch& batch) {
+        streamledger::arrow::ScopedArrowArray out_arr;
+        streamledger::arrow::ScopedArrowSchema out_schema;
+        streamledger::DagExecutor::execute_arrow_batch(
+            *compiled, batch.array.get(), batch.schema.get(),
+            out_arr.get(), out_schema.get(), use_fused);
+        batch.array = std::move(out_arr);
+        batch.schema = std::move(out_schema);
+      };
+    }
+
+    std::unique_ptr<streamledger::PrefetchEngine> engine;
+    if (resume_checkpoint_json != nullptr && resume_checkpoint_json[0] != '\0') {
+      auto ckpt = streamledger::PrefetchCheckpoint::from_json(resume_checkpoint_json);
+      engine = std::make_unique<streamledger::PrefetchEngine>(std::move(cfg), ckpt);
+    } else {
+      engine = std::make_unique<streamledger::PrefetchEngine>(std::move(cfg));
+    }
+    return new SLPrefetchEngine{std::move(engine)};
+  } catch (const std::exception& e) {
+    set_error(e.what());
+    return nullptr;
+  }
+}
+
+int sl_arrow_inspect_batch_ptrs(const struct ArrowArray* in_batch,
+                                const struct ArrowSchema* in_schema,
+                                uintptr_t* out_feat_ptr,
+                                uintptr_t* out_lbl_ptr,
+                                uint64_t* out_num_rows,
+                                uint32_t* out_feature_dim) {
+  clear_error();
+  try {
+    if (in_batch == nullptr || in_schema == nullptr) {
+      set_error("in_batch and in_schema must not be null");
+      return -1;
+    }
+    if (in_schema->format == nullptr || std::strcmp(in_schema->format, "+s") != 0 ||
+        in_batch->n_children < 2 || in_schema->n_children < 2 ||
+        in_batch->children == nullptr || in_schema->children == nullptr) {
+      set_error("Expected Struct ('+s') RecordBatch with at least 2 columns");
+      return -1;
+    }
+    const ArrowSchema* feat_sc = in_schema->children[0];
+    const ArrowSchema* lbl_sc = in_schema->children[1];
+    if (feat_sc == nullptr || lbl_sc == nullptr || feat_sc->format == nullptr ||
+        std::strncmp(feat_sc->format, "+w:", 3) != 0 ||
+        feat_sc->n_children != 1 || feat_sc->children == nullptr ||
+        feat_sc->children[0] == nullptr || feat_sc->children[0]->format == nullptr ||
+        std::strcmp(feat_sc->children[0]->format, "f") != 0 ||
+        lbl_sc->format == nullptr || std::strcmp(lbl_sc->format, "l") != 0) {
+      set_error("Expected features FixedSizeList<float32> and labels Int64");
+      return -1;
+    }
+    const uint32_t dim = static_cast<uint32_t>(std::stoul(feat_sc->format + 3));
+    const ArrowArray* feat_list = in_batch->children[0];
+    const ArrowArray* lbl_arr = in_batch->children[1];
+    if (feat_list == nullptr || lbl_arr == nullptr || feat_list->n_children != 1 ||
+        feat_list->children == nullptr || feat_list->children[0] == nullptr) {
+      set_error("Malformed Arrow child arrays");
+      return -1;
+    }
+    const ArrowArray* feat_flat = feat_list->children[0];
+    if (feat_flat->n_buffers < 2 || lbl_arr->n_buffers < 2 ||
+        feat_flat->buffers == nullptr || lbl_arr->buffers == nullptr) {
+      set_error("Arrow primitive arrays missing data buffers");
+      return -1;
+    }
+    const uint64_t num_rows = static_cast<uint64_t>(in_batch->length);
+    const uint64_t batch_off = static_cast<uint64_t>(in_batch->offset);
+    const uint64_t eff_row_off = batch_off + static_cast<uint64_t>(feat_list->offset);
+    const uint64_t eff_flat_off =
+        eff_row_off * static_cast<uint64_t>(dim) + static_cast<uint64_t>(feat_flat->offset);
+    const uint64_t eff_lbl_off = batch_off + static_cast<uint64_t>(lbl_arr->offset);
+
+    const float* feat_p =
+        feat_flat->buffers[1] ? (static_cast<const float*>(feat_flat->buffers[1]) + eff_flat_off)
+                              : nullptr;
+    const int64_t* lbl_p =
+        lbl_arr->buffers[1] ? (static_cast<const int64_t*>(lbl_arr->buffers[1]) + eff_lbl_off)
+                            : nullptr;
+
+    if (out_feat_ptr) *out_feat_ptr = reinterpret_cast<uintptr_t>(feat_p);
+    if (out_lbl_ptr) *out_lbl_ptr = reinterpret_cast<uintptr_t>(lbl_p);
+    if (out_num_rows) *out_num_rows = num_rows;
+    if (out_feature_dim) *out_feature_dim = dim;
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(e.what());
+    return -1;
+  }
+}
+
+int64_t sl_lineage_build_graph_json(const char* job_id,
+                                    const char* dispatcher_id,
+                                    const char* dataset_id,
+                                    const char* const* shard_ids,
+                                    const uint64_t* shard_num_records,
+                                    const uint32_t* shard_crc32s,
+                                    size_t num_shards,
+                                    const char* dag_logical_hash,
+                                    const char* dag_physical_hash,
+                                    const char* checkpoint_id,
+                                    const char* checkpoint_payload_hash,
+                                    uint64_t checkpoint_batches_consumed,
+                                    int include_proofs,
+                                    char* out_buf,
+                                    size_t buf_size) {
+  clear_error();
+  try {
+    if (!job_id || !dispatcher_id || !dataset_id || !dag_logical_hash ||
+        !dag_physical_hash || !checkpoint_id || !checkpoint_payload_hash) {
+      set_error("Required string arguments must not be null");
+      return -1;
+    }
+    std::vector<streamledger::ShardManifest> manifests;
+    manifests.reserve(num_shards);
+    for (size_t i = 0; i < num_shards; ++i) {
+      if (!shard_ids || !shard_ids[i] || !shard_num_records || !shard_crc32s) {
+        set_error("Shard manifest arrays must not be null when num_shards > 0");
+        return -1;
+      }
+      manifests.push_back(streamledger::ShardManifest{
+          shard_ids[i], shard_num_records[i], shard_crc32s[i]});
+    }
+    const auto graph = streamledger::MerkleLineage::build_graph(
+        job_id, dispatcher_id, dataset_id, std::move(manifests),
+        dag_logical_hash, dag_physical_hash, checkpoint_id,
+        checkpoint_payload_hash, checkpoint_batches_consumed);
+    const std::string json = graph.to_detailed_json(include_proofs != 0);
+    if (out_buf != nullptr && buf_size > 0) {
+      const size_t to_copy = std::min(json.size(), buf_size - 1);
+      std::memcpy(out_buf, json.data(), to_copy);
+      out_buf[to_copy] = '\0';
+    }
+    return static_cast<int64_t>(json.size());
   } catch (const std::exception& e) {
     set_error(e.what());
     return -1;

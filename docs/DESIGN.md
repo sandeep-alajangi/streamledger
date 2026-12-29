@@ -96,3 +96,23 @@ Prior to final benchmarking, StreamLedger underwent an independent cross-model a
 - **Honest ping-pong RAM accounting**: Updated unfused DAG baseline to realistic 2-buffer ping-pong (`peak = 2 * N`, `churn = (K-1) * N`) instead of retaining all `K-1` buffers simultaneously.
 - **Merkle second-preimage hardening**: Switched from trailing-leaf duplication to odd-leaf promotion + length-prefixed SHA-256 fields + strict ascending unique `shard_id` verification.
 - **Input & socket hardening**: Checked overflow/alignment/non-overlap in `SLSHARD1`, `ustar` magic validation, `SO_NOSIGPIPE`/`MSG_NOSIGNAL`, bounded `reserve()`, trailing-byte rejection, `sig_atomic_t` daemon signal handler, and `allow_nan=False` in Python DSL.
+
+---
+
+## 6. Roadmap Extensions Architecture (Parquet, Linux `io_uring`, DuckDB Lineage SQL)
+
+### 6.1 Apache Parquet Zero-Copy Column-Chunk Adapter (`python/streamledger/parquet_adapter.py`)
+- Uses memory-mapped `pyarrow.parquet.ParquetFile` with projection pushdown (`columns=["features", "labels"]`) reading contiguous row-group column chunks (`FixedSizeList<float32, D>`, `Int64`).
+- Batch slicing via `RecordBatch.slice(offset, count)` preserves exact zero-copy virtual buffer pointers across the Apache Arrow C Data Interface ABI (`sl_arrow_inspect_batch_ptrs` verifies `PyArrow buffer ptr == C++ ABI ptr == NumPy data_ptr == PyTorch data_ptr`).
+- `ParquetPrefetchIterator` shares decoded row-group `RecordBatch`es across worker threads using a bounded single-flight cache (`_rg_cache` + per-key `threading.Event`), avoiding redundant row-group decodes while executing C++20 Map-Fused DAGs outside the Python GIL and preserving bit-exact `(file_index, row_group_index, record_offset)` JSON checkpoints.
+
+### 6.2 Linux `io_uring` Async Direct-I/O Backend (`include/streamledger/io_uring_reader.hpp`, `src/readers/io_uring_reader.cpp`)
+- Zero external library dependency: invokes `__NR_io_uring_setup` and `__NR_io_uring_enter` directly over `<linux/io_uring.h>`, mapping SQ/CQ rings (`IORING_FEAT_SINGLE_MMAP` aware) and SQEs with acquire/release atomic head/tail barriers (TSan-clean).
+- `IoUringAsyncReader::probe_kernel_support()` detects runtime kernel/seccomp availability and automatically falls back to POSIX `pread` on macOS or kernels where `io_uring_setup` returns `ENOSYS`/`EPERM`/`EACCES`.
+- Supports `O_DIRECT` 4 KiB-aligned zero-bounce reads (`AlignedDirectBuffer`) with transparent 4 KiB bounce staging for unaligned ranges (e.g., 64B-aligned `SLSHARD1` batch slices) and automatic fallback to buffered I/O on filesystems that reject `O_DIRECT` (e.g., `tmpfs`).
+- Wired into `PrefetchEngine` (`IoBackend::kMmap`, `IoBackend::kIoUringDirect`, `IoBackend::kPosixPread`) using a lock-free thread-per-ring ownership model where each worker thread owns its own `IoUringShardReader` and submits `(features, labels)` reads together.
+
+### 6.3 DuckDB SQL Bindings over Exported Merkle Lineage Graphs (`python/streamledger/lineage_sql.py`)
+- Implements exact bit-compatible SHA-256 Merkle primitives matching `src/lineage/lineage_collector.cpp` (verified against C++ `sl_lineage_build_graph_json` / `LineageGraph::to_detailed_json()`).
+- Ingests exported lineage graphs via zero-copy PyArrow Table bulk loads into four normalized DuckDB tables (`lineage_runs`, `shard_manifests`, `lineage_edges`, `merkle_proofs`) and registers four in-SQL cryptographic UDFs (`sl_shard_leaf_hash`, `sl_verify_merkle_proof`, `sl_dag_node_hash`, `sl_graph_root_hash`).
+- Exposes first-class SQL helpers for `dataset_to_runs_provenance()`, `shard_blast_radius()` (corrupted-shard impact analysis with live Merkle proof verification), `dag_skew_audit()`, full end-to-end cryptographic tamper detection (`verify_all_runs_sql()`), zero-copy Arrow result export (`query_arrow()`), and Parquet catalog export (`export_parquet()`).
