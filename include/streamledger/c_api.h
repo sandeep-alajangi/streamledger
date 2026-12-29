@@ -19,6 +19,7 @@ extern "C" {
 typedef struct SLShardReader SLShardReader;
 typedef struct SLWebDatasetReader SLWebDatasetReader;
 typedef struct SLPrefetchEngine SLPrefetchEngine;
+typedef struct SLCompiledDag SLCompiledDag;
 
 /// Returns thread-local human-readable error message from the last failed call.
 SL_API const char* sl_last_error(void);
@@ -126,6 +127,54 @@ SL_API int64_t sl_prefetch_checkpoint_json(const SLPrefetchEngine* engine,
 
 SL_API uint64_t sl_prefetch_total_batches(const SLPrefetchEngine* engine);
 SL_API uint64_t sl_prefetch_first_batch_wait_ns(const SLPrefetchEngine* engine);
+
+/// Creates a warm-start PrefetchEngine that executes a compiled C++20 DAG
+/// directly inside background worker threads (zero Python/GIL overhead).
+SL_API SLPrefetchEngine* sl_prefetch_create_with_dag(
+    const char* const* shard_paths,
+    size_t num_shards,
+    uint64_t batch_size,
+    size_t num_workers,
+    size_t prefetch_depth,
+    int warm_start,
+    int shuffle_shards,
+    uint64_t epoch,
+    uint64_t seed,
+    uint32_t rank,
+    uint32_t world_size,
+    uint64_t simulated_io_delay_us,
+    const char* resume_checkpoint_json,
+    const char* dag_json,
+    int enable_fusion);
+
+/// Compiles a canonical DAG JSON specification with optional Map-Fusion pass.
+SL_API SLCompiledDag* sl_dag_compile_json(const char* dag_json, int enable_fusion);
+SL_API void sl_dag_destroy(SLCompiledDag* dag);
+
+SL_API const char* sl_dag_logical_hash(const SLCompiledDag* dag);
+SL_API const char* sl_dag_physical_hash(const SLCompiledDag* dag);
+SL_API size_t sl_dag_num_logical_ops(const SLCompiledDag* dag);
+SL_API size_t sl_dag_num_physical_ops(const SLCompiledDag* dag);
+
+/// Executes a compiled DAG over contiguous float32 [num_rows, feature_dim].
+SL_API int sl_dag_execute_f32(const SLCompiledDag* dag,
+                              const float* input,
+                              float* output,
+                              size_t num_rows,
+                              uint32_t feature_dim,
+                              int use_fused,
+                              uint64_t* out_peak_intermediate_bytes,
+                              uint64_t* out_total_allocated_bytes,
+                              uint64_t* out_num_passes,
+                              uint64_t* out_elapsed_ns);
+
+/// Executes a compiled DAG over an Apache Arrow RecordBatch ("features", "labels").
+SL_API int sl_dag_execute_arrow_batch(const SLCompiledDag* dag,
+                                      const struct ArrowArray* in_batch,
+                                      const struct ArrowSchema* in_schema,
+                                      struct ArrowArray* out_batch,
+                                      struct ArrowSchema* out_schema,
+                                      int use_fused);
 
 #ifdef __cplusplus
 }  // extern "C"

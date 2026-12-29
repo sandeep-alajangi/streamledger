@@ -233,6 +233,25 @@ def get_lib() -> ctypes.CDLL:
     lib.sl_prefetch_first_batch_wait_ns.argtypes = [ctypes.c_void_p]
     lib.sl_prefetch_first_batch_wait_ns.restype = ctypes.c_uint64
 
+    lib.sl_prefetch_create_with_dag.argtypes = [
+        ctypes.POINTER(ctypes.c_char_p),
+        ctypes.c_size_t,
+        ctypes.c_uint64,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint64,
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.c_int,
+    ]
+    lib.sl_prefetch_create_with_dag.restype = ctypes.c_void_p
+
     _LIB = lib
     return _LIB
 
@@ -476,6 +495,8 @@ class PrefetchIterator:
         world_size: int = 1,
         simulated_io_delay_us: int = 0,
         resume_checkpoint_json: Optional[str] = None,
+        dag_json: Optional[str] = None,
+        enable_fusion: bool = True,
     ) -> None:
         self._lib = get_lib()
         encoded: List[bytes] = [str(p).encode("utf-8") for p in shard_paths]
@@ -485,21 +506,40 @@ class PrefetchIterator:
             if resume_checkpoint_json is not None
             else None
         )
-        self._handle = self._lib.sl_prefetch_create(
-            c_paths,
-            ctypes.c_size_t(len(encoded)),
-            ctypes.c_uint64(batch_size),
-            ctypes.c_size_t(num_workers),
-            ctypes.c_size_t(prefetch_depth),
-            ctypes.c_int(1 if warm_start else 0),
-            ctypes.c_int(1 if shuffle_shards else 0),
-            ctypes.c_uint64(epoch),
-            ctypes.c_uint64(seed),
-            ctypes.c_uint32(rank),
-            ctypes.c_uint32(world_size),
-            ctypes.c_uint64(simulated_io_delay_us),
-            ckpt_bytes,
-        )
+        if dag_json is not None:
+            self._handle = self._lib.sl_prefetch_create_with_dag(
+                c_paths,
+                ctypes.c_size_t(len(encoded)),
+                ctypes.c_uint64(batch_size),
+                ctypes.c_size_t(num_workers),
+                ctypes.c_size_t(prefetch_depth),
+                ctypes.c_int(1 if warm_start else 0),
+                ctypes.c_int(1 if shuffle_shards else 0),
+                ctypes.c_uint64(epoch),
+                ctypes.c_uint64(seed),
+                ctypes.c_uint32(rank),
+                ctypes.c_uint32(world_size),
+                ctypes.c_uint64(simulated_io_delay_us),
+                ckpt_bytes,
+                dag_json.encode("utf-8"),
+                ctypes.c_int(1 if enable_fusion else 0),
+            )
+        else:
+            self._handle = self._lib.sl_prefetch_create(
+                c_paths,
+                ctypes.c_size_t(len(encoded)),
+                ctypes.c_uint64(batch_size),
+                ctypes.c_size_t(num_workers),
+                ctypes.c_size_t(prefetch_depth),
+                ctypes.c_int(1 if warm_start else 0),
+                ctypes.c_int(1 if shuffle_shards else 0),
+                ctypes.c_uint64(epoch),
+                ctypes.c_uint64(seed),
+                ctypes.c_uint32(rank),
+                ctypes.c_uint32(world_size),
+                ctypes.c_uint64(simulated_io_delay_us),
+                ckpt_bytes,
+            )
         if not self._handle:
             raise RuntimeError(f"sl_prefetch_create failed: {_last_error(self._lib)}")
         self.last_batch_id: int = 0

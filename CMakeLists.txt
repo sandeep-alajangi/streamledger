@@ -55,6 +55,8 @@ add_library(streamledger_core STATIC
   src/readers/arrow_c_abi.cpp
   src/readers/shard_reader.cpp
   src/prefetch/prefetch_engine.cpp
+  src/dag/sha256.cpp
+  src/dag/dag_compiler.cpp
 )
 target_include_directories(streamledger_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -91,4 +93,8 @@ if(STREAMLEDGER_BUILD_TESTS)
   add_executable(test_prefetch tests/test_prefetch.cpp)
   target_link_libraries(test_prefetch PRIVATE streamledger_core streamledger_c streamledger_compile_opts)
   add_test(NAME test_prefetch COMMAND test_prefetch)
+
+  add_executable(test_dag tests/test_dag.cpp)
+  target_link_libraries(test_dag PRIVATE streamledger_core streamledger_c streamledger_compile_opts)
+  add_test(NAME test_dag COMMAND test_dag)
 endif()

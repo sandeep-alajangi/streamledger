@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "streamledger/arrow_c_abi.h"
+#include "streamledger/dag_ir.hpp"
 #include "streamledger/prefetch_engine.hpp"
 #include "streamledger/shard_reader.hpp"
 
@@ -22,6 +23,10 @@ struct SLWebDatasetReader {
 
 struct SLPrefetchEngine {
   std::unique_ptr<streamledger::PrefetchEngine> impl;
+};
+
+struct SLCompiledDag {
+  streamledger::CompiledDag impl;
 };
 
 namespace {
@@ -392,6 +397,164 @@ uint64_t sl_prefetch_total_batches(const SLPrefetchEngine* engine) {
 
 uint64_t sl_prefetch_first_batch_wait_ns(const SLPrefetchEngine* engine) {
   return engine ? engine->impl->first_batch_wait_ns() : 0;
+}
+
+SLPrefetchEngine* sl_prefetch_create_with_dag(const char* const* shard_paths,
+                                              size_t num_shards,
+                                              uint64_t batch_size,
+                                              size_t num_workers,
+                                              size_t prefetch_depth,
+                                              int warm_start,
+                                              int shuffle_shards,
+                                              uint64_t epoch,
+                                              uint64_t seed,
+                                              uint32_t rank,
+                                              uint32_t world_size,
+                                              uint64_t simulated_io_delay_us,
+                                              const char* resume_checkpoint_json,
+                                              const char* dag_json,
+                                              int enable_fusion) {
+  clear_error();
+  try {
+    if (shard_paths == nullptr || num_shards == 0) {
+      set_error("shard_paths must be non-empty");
+      return nullptr;
+    }
+    streamledger::PrefetchConfig cfg;
+    cfg.shard_paths.reserve(num_shards);
+    for (size_t i = 0; i < num_shards; ++i) {
+      if (shard_paths[i] == nullptr) {
+        set_error("shard_paths contains null entry");
+        return nullptr;
+      }
+      cfg.shard_paths.emplace_back(shard_paths[i]);
+    }
+    cfg.batch_size = batch_size;
+    cfg.num_workers = num_workers;
+    cfg.prefetch_depth = prefetch_depth;
+    cfg.warm_start = (warm_start != 0);
+    cfg.shuffle_shards = (shuffle_shards != 0);
+    cfg.epoch = epoch;
+    cfg.seed = seed;
+    cfg.rank = rank;
+    cfg.world_size = world_size;
+    cfg.simulated_io_delay_us = simulated_io_delay_us;
+
+    if (dag_json != nullptr && dag_json[0] != '\0') {
+      auto graph = streamledger::DagGraph::from_json(dag_json);
+      auto compiled = std::make_shared<streamledger::CompiledDag>(
+          streamledger::DagCompiler::compile(graph, enable_fusion != 0));
+      const bool use_fused = (enable_fusion != 0);
+      cfg.transform_hook = [compiled, use_fused](streamledger::PrefetchedBatch& batch) {
+        streamledger::arrow::ScopedArrowArray out_arr;
+        streamledger::arrow::ScopedArrowSchema out_schema;
+        streamledger::DagExecutor::execute_arrow_batch(
+            *compiled, batch.array.get(), batch.schema.get(),
+            out_arr.get(), out_schema.get(), use_fused);
+        batch.array = std::move(out_arr);
+        batch.schema = std::move(out_schema);
+      };
+    }
+
+    std::unique_ptr<streamledger::PrefetchEngine> engine;
+    if (resume_checkpoint_json != nullptr && resume_checkpoint_json[0] != '\0') {
+      auto ckpt = streamledger::PrefetchCheckpoint::from_json(resume_checkpoint_json);
+      engine = std::make_unique<streamledger::PrefetchEngine>(std::move(cfg), ckpt);
+    } else {
+      engine = std::make_unique<streamledger::PrefetchEngine>(std::move(cfg));
+    }
+    return new SLPrefetchEngine{std::move(engine)};
+  } catch (const std::exception& e) {
+    set_error(e.what());
+    return nullptr;
+  }
+}
+
+SLCompiledDag* sl_dag_compile_json(const char* dag_json, int enable_fusion) {
+  clear_error();
+  try {
+    if (dag_json == nullptr) {
+      set_error("dag_json must not be null");
+      return nullptr;
+    }
+    auto graph = streamledger::DagGraph::from_json(dag_json);
+    auto compiled = streamledger::DagCompiler::compile(graph, enable_fusion != 0);
+    return new SLCompiledDag{std::move(compiled)};
+  } catch (const std::exception& e) {
+    set_error(e.what());
+    return nullptr;
+  }
+}
+
+void sl_dag_destroy(SLCompiledDag* dag) {
+  delete dag;
+}
+
+const char* sl_dag_logical_hash(const SLCompiledDag* dag) {
+  return dag ? dag->impl.logical_ir_hash.c_str() : "";
+}
+
+const char* sl_dag_physical_hash(const SLCompiledDag* dag) {
+  return dag ? dag->impl.physical_ir_hash.c_str() : "";
+}
+
+size_t sl_dag_num_logical_ops(const SLCompiledDag* dag) {
+  return dag ? dag->impl.logical_graph.ops.size() : 0;
+}
+
+size_t sl_dag_num_physical_ops(const SLCompiledDag* dag) {
+  return dag ? dag->impl.physical_graph.ops.size() : 0;
+}
+
+int sl_dag_execute_f32(const SLCompiledDag* dag,
+                       const float* input,
+                       float* output,
+                       size_t num_rows,
+                       uint32_t feature_dim,
+                       int use_fused,
+                       uint64_t* out_peak_intermediate_bytes,
+                       uint64_t* out_total_allocated_bytes,
+                       uint64_t* out_num_passes,
+                       uint64_t* out_elapsed_ns) {
+  clear_error();
+  try {
+    if (dag == nullptr || input == nullptr || output == nullptr) {
+      set_error("dag, input, and output must not be null");
+      return -1;
+    }
+    streamledger::DagExecMetrics metrics;
+    streamledger::DagExecutor::execute(
+        dag->impl, input, output, num_rows, feature_dim, use_fused != 0, &metrics);
+    if (out_peak_intermediate_bytes) *out_peak_intermediate_bytes = metrics.peak_intermediate_bytes;
+    if (out_total_allocated_bytes) *out_total_allocated_bytes = metrics.total_allocated_bytes;
+    if (out_num_passes) *out_num_passes = metrics.num_memory_passes;
+    if (out_elapsed_ns) *out_elapsed_ns = metrics.elapsed_ns;
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(e.what());
+    return -1;
+  }
+}
+
+int sl_dag_execute_arrow_batch(const SLCompiledDag* dag,
+                               const struct ArrowArray* in_batch,
+                               const struct ArrowSchema* in_schema,
+                               struct ArrowArray* out_batch,
+                               struct ArrowSchema* out_schema,
+                               int use_fused) {
+  clear_error();
+  try {
+    if (dag == nullptr) {
+      set_error("dag must not be null");
+      return -1;
+    }
+    streamledger::DagExecutor::execute_arrow_batch(
+        dag->impl, in_batch, in_schema, out_batch, out_schema, use_fused != 0);
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(e.what());
+    return -1;
+  }
 }
 
 }  // extern "C"
