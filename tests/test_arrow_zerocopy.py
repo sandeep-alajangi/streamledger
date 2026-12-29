@@ -12,6 +12,7 @@ import pytest
 import torch
 
 from streamledger.arrow_bridge import (
+    PrefetchIterator,
     ShardReader,
     WebDatasetReader,
     live_arrow_buffers,
@@ -125,3 +126,50 @@ def test_webdataset_tar_zero_copy_and_record_batch(tmp_path: Path) -> None:
     del arr, arr_np, rb
     gc.collect()
     assert live_arrow_buffers() == base_bufs
+
+
+def test_python_prefetch_warm_start_and_checkpoint_resume(tmp_path: Path) -> None:
+    shard_paths = []
+    rng = np.random.default_rng(7)
+    for s in range(4):
+        p = tmp_path / f"shard_{s:02d}.slshard"
+        feats = rng.standard_normal((128, 16)).astype(np.float32)
+        lbls = np.arange(s * 128, (s + 1) * 128, dtype=np.int64)
+        write_float32_shard(p, feats, lbls)
+        shard_paths.append(p)
+
+    # Full baseline run
+    baseline = []
+    with PrefetchIterator(
+        shard_paths, batch_size=32, num_workers=4, prefetch_depth=8,
+        warm_start=True, shuffle_shards=True, epoch=2, seed=99,
+    ) as it:
+        for f_np, l_np in it:
+            baseline.append((f_np.copy(), l_np.copy()))
+
+    assert len(baseline) == 16
+
+    # Mid-epoch checkpoint + resume
+    stitched = []
+    with PrefetchIterator(
+        shard_paths, batch_size=32, num_workers=4, prefetch_depth=8,
+        warm_start=True, shuffle_shards=True, epoch=2, seed=99,
+    ) as it:
+        for _ in range(7):
+            f_np, l_np = next(it)
+            stitched.append((f_np.copy(), l_np.copy()))
+        ckpt_json = it.checkpoint_json()
+
+    with PrefetchIterator(
+        shard_paths, batch_size=32, num_workers=4, prefetch_depth=8,
+        warm_start=True, shuffle_shards=True, epoch=2, seed=99,
+        resume_checkpoint_json=ckpt_json,
+    ) as resumed:
+        for f_np, l_np in resumed:
+            stitched.append((f_np.copy(), l_np.copy()))
+
+    assert len(stitched) == len(baseline)
+    for (bf, bl), (sf, sl) in zip(baseline, stitched):
+        np.testing.assert_array_equal(bf, sf)
+        np.testing.assert_array_equal(bl, sl)
+

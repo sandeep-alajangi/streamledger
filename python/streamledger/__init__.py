@@ -1,6 +1,7 @@
 """StreamLedger: High-throughput, zero-copy, lineage-verified ML input pipeline."""
 
 from streamledger.arrow_bridge import (
+    PrefetchIterator,
     ShardReader,
     WebDatasetReader,
     live_arrow_buffers,
@@ -9,6 +10,7 @@ from streamledger.arrow_bridge import (
 )
 
 __all__ = [
+    "PrefetchIterator",
     "ShardReader",
     "WebDatasetReader",
     "live_arrow_buffers",

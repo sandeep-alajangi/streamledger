@@ -54,6 +54,7 @@ endif()
 add_library(streamledger_core STATIC
   src/readers/arrow_c_abi.cpp
   src/readers/shard_reader.cpp
+  src/prefetch/prefetch_engine.cpp
 )
 target_include_directories(streamledger_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -86,4 +87,8 @@ if(STREAMLEDGER_BUILD_TESTS)
   add_executable(test_readers tests/test_readers.cpp)
   target_link_libraries(test_readers PRIVATE streamledger_core streamledger_c streamledger_compile_opts)
   add_test(NAME test_readers COMMAND test_readers)
+
+  add_executable(test_prefetch tests/test_prefetch.cpp)
+  target_link_libraries(test_prefetch PRIVATE streamledger_core streamledger_c streamledger_compile_opts)
+  add_test(NAME test_prefetch COMMAND test_prefetch)
 endif()

@@ -1,6 +1,7 @@
 #ifndef STREAMLEDGER_C_API_H
 #define STREAMLEDGER_C_API_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #include "streamledger/arrow_c_abi.h"
@@ -17,6 +18,7 @@ extern "C" {
 
 typedef struct SLShardReader SLShardReader;
 typedef struct SLWebDatasetReader SLWebDatasetReader;
+typedef struct SLPrefetchEngine SLPrefetchEngine;
 
 /// Returns thread-local human-readable error message from the last failed call.
 SL_API const char* sl_last_error(void);
@@ -87,6 +89,43 @@ SL_API int sl_wds_export_batch_arrow(const SLWebDatasetReader* reader,
                                      uint64_t count,
                                      struct ArrowArray* out_array,
                                      struct ArrowSchema* out_schema);
+
+/// Creates a warm-start / lazy async C++20 PrefetchEngine over SLSHARD1 files.
+/// Pass `resume_checkpoint_json = NULL` for a fresh epoch, or a checkpoint JSON
+/// string returned by `sl_prefetch_checkpoint_json` for bit-exact resume.
+SL_API SLPrefetchEngine* sl_prefetch_create(const char* const* shard_paths,
+                                            size_t num_shards,
+                                            uint64_t batch_size,
+                                            size_t num_workers,
+                                            size_t prefetch_depth,
+                                            int warm_start,
+                                            int shuffle_shards,
+                                            uint64_t epoch,
+                                            uint64_t seed,
+                                            uint32_t rank,
+                                            uint32_t world_size,
+                                            uint64_t simulated_io_delay_us,
+                                            const char* resume_checkpoint_json);
+
+SL_API void sl_prefetch_destroy(SLPrefetchEngine* engine);
+
+/// Pulls the next deterministic zero-copy Arrow RecordBatch.
+/// Returns 1 on batch, 0 on EOF, -1 on error (check sl_last_error).
+SL_API int sl_prefetch_next(SLPrefetchEngine* engine,
+                            struct ArrowArray* out_array,
+                            struct ArrowSchema* out_schema,
+                            uint64_t* out_batch_id,
+                            uint64_t* out_io_ns,
+                            uint64_t* out_produce_ns);
+
+/// Serializes the exact deterministic checkpoint JSON into `out_buf`.
+/// Returns required byte length (excluding NUL), or -1 on error.
+SL_API int64_t sl_prefetch_checkpoint_json(const SLPrefetchEngine* engine,
+                                           char* out_buf,
+                                           size_t buf_size);
+
+SL_API uint64_t sl_prefetch_total_batches(const SLPrefetchEngine* engine);
+SL_API uint64_t sl_prefetch_first_batch_wait_ns(const SLPrefetchEngine* engine);
 
 #ifdef __cplusplus
 }  // extern "C"

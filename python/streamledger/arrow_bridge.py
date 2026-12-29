@@ -16,7 +16,7 @@ import os
 import platform
 import warnings
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 import pyarrow as pa
@@ -188,6 +188,50 @@ def get_lib() -> ctypes.CDLL:
         ctypes.POINTER(ArrowSchema),
     ]
     lib.sl_wds_export_batch_arrow.restype = ctypes.c_int
+
+    # Warm-start async C++ PrefetchEngine
+    lib.sl_prefetch_create.argtypes = [
+        ctypes.POINTER(ctypes.c_char_p),
+        ctypes.c_size_t,
+        ctypes.c_uint64,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint64,
+        ctypes.c_char_p,
+    ]
+    lib.sl_prefetch_create.restype = ctypes.c_void_p
+
+    lib.sl_prefetch_destroy.argtypes = [ctypes.c_void_p]
+    lib.sl_prefetch_destroy.restype = None
+
+    lib.sl_prefetch_next.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ArrowArray),
+        ctypes.POINTER(ArrowSchema),
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint64),
+    ]
+    lib.sl_prefetch_next.restype = ctypes.c_int
+
+    lib.sl_prefetch_checkpoint_json.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+    ]
+    lib.sl_prefetch_checkpoint_json.restype = ctypes.c_int64
+
+    lib.sl_prefetch_total_batches.argtypes = [ctypes.c_void_p]
+    lib.sl_prefetch_total_batches.restype = ctypes.c_uint64
+
+    lib.sl_prefetch_first_batch_wait_ns.argtypes = [ctypes.c_void_p]
+    lib.sl_prefetch_first_batch_wait_ns.restype = ctypes.c_uint64
 
     _LIB = lib
     return _LIB
@@ -413,3 +457,129 @@ class WebDatasetReader:
         return pa.RecordBatch._import_from_c(
             ctypes.addressof(c_array), ctypes.addressof(c_schema)
         )
+
+
+class PrefetchIterator:
+    """Python wrapper around C++20 warm-start async PrefetchEngine with JSON checkpoints."""
+
+    def __init__(
+        self,
+        shard_paths: Sequence[str | Path],
+        batch_size: int = 64,
+        num_workers: int = 4,
+        prefetch_depth: int = 8,
+        warm_start: bool = True,
+        shuffle_shards: bool = False,
+        epoch: int = 0,
+        seed: int = 42,
+        rank: int = 0,
+        world_size: int = 1,
+        simulated_io_delay_us: int = 0,
+        resume_checkpoint_json: Optional[str] = None,
+    ) -> None:
+        self._lib = get_lib()
+        encoded: List[bytes] = [str(p).encode("utf-8") for p in shard_paths]
+        c_paths = (ctypes.c_char_p * len(encoded))(*encoded)
+        ckpt_bytes = (
+            resume_checkpoint_json.encode("utf-8")
+            if resume_checkpoint_json is not None
+            else None
+        )
+        self._handle = self._lib.sl_prefetch_create(
+            c_paths,
+            ctypes.c_size_t(len(encoded)),
+            ctypes.c_uint64(batch_size),
+            ctypes.c_size_t(num_workers),
+            ctypes.c_size_t(prefetch_depth),
+            ctypes.c_int(1 if warm_start else 0),
+            ctypes.c_int(1 if shuffle_shards else 0),
+            ctypes.c_uint64(epoch),
+            ctypes.c_uint64(seed),
+            ctypes.c_uint32(rank),
+            ctypes.c_uint32(world_size),
+            ctypes.c_uint64(simulated_io_delay_us),
+            ckpt_bytes,
+        )
+        if not self._handle:
+            raise RuntimeError(f"sl_prefetch_create failed: {_last_error(self._lib)}")
+        self.last_batch_id: int = 0
+        self.last_io_ns: int = 0
+        self.last_produce_ns: int = 0
+
+    def close(self) -> None:
+        if self._handle:
+            self._lib.sl_prefetch_destroy(self._handle)
+            self._handle = None
+
+    def __enter__(self) -> "PrefetchIterator":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        self.close()
+
+    def _ensure_open(self) -> int:
+        if not self._handle:
+            raise RuntimeError("PrefetchIterator is closed")
+        return self._handle
+
+    @property
+    def total_batches(self) -> int:
+        return int(self._lib.sl_prefetch_total_batches(self._ensure_open()))
+
+    @property
+    def first_batch_wait_ns(self) -> int:
+        return int(self._lib.sl_prefetch_first_batch_wait_ns(self._ensure_open()))
+
+    def checkpoint_json(self) -> str:
+        h = self._ensure_open()
+        needed = int(self._lib.sl_prefetch_checkpoint_json(h, None, 0))
+        if needed < 0:
+            raise RuntimeError(_last_error(self._lib))
+        buf = ctypes.create_string_buffer(needed + 1)
+        rc = int(self._lib.sl_prefetch_checkpoint_json(h, buf, needed + 1))
+        if rc < 0:
+            raise RuntimeError(_last_error(self._lib))
+        return buf.value.decode("utf-8")
+
+    def next_arrow(self) -> Optional[pa.RecordBatch]:
+        c_array = ArrowArray()
+        c_schema = ArrowSchema()
+        batch_id = ctypes.c_uint64(0)
+        io_ns = ctypes.c_uint64(0)
+        produce_ns = ctypes.c_uint64(0)
+        rc = self._lib.sl_prefetch_next(
+            self._ensure_open(),
+            ctypes.byref(c_array),
+            ctypes.byref(c_schema),
+            ctypes.byref(batch_id),
+            ctypes.byref(io_ns),
+            ctypes.byref(produce_ns),
+        )
+        if rc == 0:
+            return None
+        if rc < 0:
+            raise RuntimeError(_last_error(self._lib))
+        self.last_batch_id = int(batch_id.value)
+        self.last_io_ns = int(io_ns.value)
+        self.last_produce_ns = int(produce_ns.value)
+        return pa.RecordBatch._import_from_c(
+            ctypes.addressof(c_array), ctypes.addressof(c_schema)
+        )
+
+    def __iter__(self) -> "PrefetchIterator":
+        return self
+
+    def __next__(self) -> Tuple[np.ndarray, np.ndarray]:
+        rb = self.next_arrow()
+        if rb is None:
+            raise StopIteration
+        feat_col = rb.column("features")
+        lbl_col = rb.column("labels")
+        dim = feat_col.type.list_size
+        feat_np = feat_col.values.to_numpy(zero_copy_only=True).reshape(rb.num_rows, dim)
+        lbl_np = lbl_col.to_numpy(zero_copy_only=True)
+        return feat_np, lbl_np
+

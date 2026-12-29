@@ -1,12 +1,15 @@
 #include "streamledger/c_api.h"
 
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <memory>
 #include <span>
 #include <string>
+#include <vector>
 
 #include "streamledger/arrow_c_abi.h"
+#include "streamledger/prefetch_engine.hpp"
 #include "streamledger/shard_reader.hpp"
 
 struct SLShardReader {
@@ -15,6 +18,10 @@ struct SLShardReader {
 
 struct SLWebDatasetReader {
   std::unique_ptr<streamledger::WebDatasetTarReader> impl;
+};
+
+struct SLPrefetchEngine {
+  std::unique_ptr<streamledger::PrefetchEngine> impl;
 };
 
 namespace {
@@ -260,6 +267,131 @@ int sl_wds_export_batch_arrow(const SLWebDatasetReader* reader,
     set_error(e.what());
     return -1;
   }
+}
+
+SLPrefetchEngine* sl_prefetch_create(const char* const* shard_paths,
+                                     size_t num_shards,
+                                     uint64_t batch_size,
+                                     size_t num_workers,
+                                     size_t prefetch_depth,
+                                     int warm_start,
+                                     int shuffle_shards,
+                                     uint64_t epoch,
+                                     uint64_t seed,
+                                     uint32_t rank,
+                                     uint32_t world_size,
+                                     uint64_t simulated_io_delay_us,
+                                     const char* resume_checkpoint_json) {
+  clear_error();
+  try {
+    if (shard_paths == nullptr || num_shards == 0) {
+      set_error("shard_paths must be non-empty");
+      return nullptr;
+    }
+    streamledger::PrefetchConfig cfg;
+    cfg.shard_paths.reserve(num_shards);
+    for (size_t i = 0; i < num_shards; ++i) {
+      if (shard_paths[i] == nullptr) {
+        set_error("shard_paths contains null entry");
+        return nullptr;
+      }
+      cfg.shard_paths.emplace_back(shard_paths[i]);
+    }
+    cfg.batch_size = batch_size;
+    cfg.num_workers = num_workers;
+    cfg.prefetch_depth = prefetch_depth;
+    cfg.warm_start = (warm_start != 0);
+    cfg.shuffle_shards = (shuffle_shards != 0);
+    cfg.epoch = epoch;
+    cfg.seed = seed;
+    cfg.rank = rank;
+    cfg.world_size = world_size;
+    cfg.simulated_io_delay_us = simulated_io_delay_us;
+
+    std::unique_ptr<streamledger::PrefetchEngine> engine;
+    if (resume_checkpoint_json != nullptr && resume_checkpoint_json[0] != '\0') {
+      auto ckpt = streamledger::PrefetchCheckpoint::from_json(resume_checkpoint_json);
+      engine = std::make_unique<streamledger::PrefetchEngine>(std::move(cfg), ckpt);
+    } else {
+      engine = std::make_unique<streamledger::PrefetchEngine>(std::move(cfg));
+    }
+    return new SLPrefetchEngine{std::move(engine)};
+  } catch (const std::exception& e) {
+    set_error(e.what());
+    return nullptr;
+  }
+}
+
+void sl_prefetch_destroy(SLPrefetchEngine* engine) {
+  delete engine;
+}
+
+int sl_prefetch_next(SLPrefetchEngine* engine,
+                     struct ArrowArray* out_array,
+                     struct ArrowSchema* out_schema,
+                     uint64_t* out_batch_id,
+                     uint64_t* out_io_ns,
+                     uint64_t* out_produce_ns) {
+  clear_error();
+  try {
+    if (engine == nullptr || out_array == nullptr || out_schema == nullptr) {
+      set_error("engine, out_array, and out_schema must not be null");
+      return -1;
+    }
+    auto batch = engine->impl->next();
+    if (!batch.has_value()) {
+      return 0;
+    }
+    *out_array = batch->array.release_to_caller();
+    *out_schema = batch->schema.release_to_caller();
+    if (out_batch_id != nullptr) {
+      *out_batch_id = batch->global_batch_id;
+    }
+    if (out_io_ns != nullptr) {
+      *out_io_ns = batch->io_ready_ns >= batch->produce_start_ns
+                       ? (batch->io_ready_ns - batch->produce_start_ns)
+                       : 0;
+    }
+    if (out_produce_ns != nullptr) {
+      *out_produce_ns = batch->produce_end_ns >= batch->produce_start_ns
+                            ? (batch->produce_end_ns - batch->produce_start_ns)
+                            : 0;
+    }
+    return 1;
+  } catch (const std::exception& e) {
+    set_error(e.what());
+    return -1;
+  }
+}
+
+int64_t sl_prefetch_checkpoint_json(const SLPrefetchEngine* engine,
+                                    char* out_buf,
+                                    size_t buf_size) {
+  clear_error();
+  try {
+    if (engine == nullptr) {
+      set_error("engine must not be null");
+      return -1;
+    }
+    const std::string json = engine->impl->checkpoint().to_json();
+    if (out_buf != nullptr && buf_size > 0) {
+      const size_t to_copy = std::min(json.size(), buf_size - 1);
+      std::memcpy(out_buf, json.data(), to_copy);
+      out_buf[to_copy] = '\0';
+    }
+    return static_cast<int64_t>(json.size());
+  } catch (const std::exception& e) {
+    set_error(e.what());
+    return -1;
+  }
+}
+
+uint64_t sl_prefetch_total_batches(const SLPrefetchEngine* engine) {
+  return engine ? engine->impl->total_batches() : 0;
+}
+
+uint64_t sl_prefetch_first_batch_wait_ns(const SLPrefetchEngine* engine) {
+  return engine ? engine->impl->first_batch_wait_ns() : 0;
 }
 
 }  // extern "C"
