@@ -57,6 +57,8 @@ add_library(streamledger_core STATIC
   src/prefetch/prefetch_engine.cpp
   src/dag/sha256.cpp
   src/dag/dag_compiler.cpp
+  src/lineage/lineage_collector.cpp
+  src/lineage/batch_combiner.cpp
 )
 target_include_directories(streamledger_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -83,6 +85,10 @@ set_target_properties(streamledger_c PROPERTIES
   SOVERSION 0
 )
 
+# Standalone out-of-process Unix Domain Socket lineage collector daemon
+add_executable(streamledger_lineage_daemon src/lineage/lineage_daemon_main.cpp)
+target_link_libraries(streamledger_lineage_daemon PRIVATE streamledger_core streamledger_compile_opts)
+
 if(STREAMLEDGER_BUILD_TESTS)
   enable_testing()
 
@@ -97,4 +103,8 @@ if(STREAMLEDGER_BUILD_TESTS)
   add_executable(test_dag tests/test_dag.cpp)
   target_link_libraries(test_dag PRIVATE streamledger_core streamledger_c streamledger_compile_opts)
   add_test(NAME test_dag COMMAND test_dag)
+
+  add_executable(test_lineage tests/test_lineage.cpp)
+  target_link_libraries(test_lineage PRIVATE streamledger_core streamledger_c streamledger_compile_opts)
+  add_test(NAME test_lineage COMMAND test_lineage)
 endif()
