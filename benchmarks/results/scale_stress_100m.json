@@ -1,0 +1,167 @@
+{
+  "part1_lineage_100m_combiner": {
+    "peak_rss_gib": 10.2187,
+    "merkle_100m_shards_verified": 2500,
+    "merkle_100m_verified": true,
+    "merkle_100m_tamper_detected": true,
+    "merkle_100m_build_verify_ms": 4.3112,
+    "scale_sweep": [
+      {
+        "num_events": 1000000,
+        "raw_bytes": 32000000,
+        "unique_edges": 1000,
+        "post_phase1_entries": 16000,
+        "naive_sort_ms": 51.8706,
+        "three_phase_16t_ms": 1.898,
+        "phase1_prededup_ms": 1.0726,
+        "phase2_partition_ms": 0.6258,
+        "phase3_reduce_ms": 0.1995,
+        "speedup_vs_naive": 27.3297,
+        "throughput_mevents_per_sec": 526.8818,
+        "throughput_gib_per_sec": 15.7023,
+        "exact_equivalence": true
+      },
+      {
+        "num_events": 10000000,
+        "raw_bytes": 320000000,
+        "unique_edges": 10000,
+        "post_phase1_entries": 160000,
+        "naive_sort_ms": 416.484,
+        "three_phase_16t_ms": 11.7497,
+        "phase1_prededup_ms": 9.5787,
+        "phase2_partition_ms": 1.5214,
+        "phase3_reduce_ms": 0.6496,
+        "speedup_vs_naive": 35.4463,
+        "throughput_mevents_per_sec": 851.085,
+        "throughput_gib_per_sec": 25.3643,
+        "exact_equivalence": true
+      },
+      {
+        "num_events": 50000000,
+        "raw_bytes": 1600000000,
+        "unique_edges": 50000,
+        "post_phase1_entries": 800000,
+        "naive_sort_ms": 2366.1759,
+        "three_phase_16t_ms": 74.973,
+        "phase1_prededup_ms": 69.194,
+        "phase2_partition_ms": 2.5892,
+        "phase3_reduce_ms": 3.1898,
+        "speedup_vs_naive": 31.5604,
+        "throughput_mevents_per_sec": 666.9064,
+        "throughput_gib_per_sec": 19.8754,
+        "exact_equivalence": true
+      },
+      {
+        "num_events": 100000000,
+        "raw_bytes": 3200000000,
+        "unique_edges": 100000,
+        "post_phase1_entries": 1600000,
+        "naive_sort_ms": 5144.1435,
+        "three_phase_16t_ms": 190.117,
+        "phase1_prededup_ms": 180.0979,
+        "phase2_partition_ms": 3.5547,
+        "phase3_reduce_ms": 6.4643,
+        "speedup_vs_naive": 27.0578,
+        "throughput_mevents_per_sec": 525.9919,
+        "throughput_gib_per_sec": 15.6758,
+        "exact_equivalence": true
+      }
+    ],
+    "thread_sweep_100m": [
+      {
+        "threads": 1,
+        "total_ms": 703.8582,
+        "phase1_ms": 695.1365,
+        "phase2_ms": 1.1017,
+        "phase3_ms": 7.62,
+        "throughput_mevents_per_sec": 142.0741,
+        "throughput_gib_per_sec": 4.2341,
+        "speedup_vs_1t": 1.0
+      },
+      {
+        "threads": 4,
+        "total_ms": 326.3241,
+        "phase1_ms": 318.4875,
+        "phase2_ms": 1.4553,
+        "phase3_ms": 6.3813,
+        "throughput_mevents_per_sec": 306.4438,
+        "throughput_gib_per_sec": 9.1327,
+        "speedup_vs_1t": 2.1569
+      },
+      {
+        "threads": 8,
+        "total_ms": 235.1267,
+        "phase1_ms": 226.7484,
+        "phase2_ms": 2.0093,
+        "phase3_ms": 6.3689,
+        "throughput_mevents_per_sec": 425.3025,
+        "throughput_gib_per_sec": 12.675,
+        "speedup_vs_1t": 2.9935
+      },
+      {
+        "threads": 16,
+        "total_ms": 183.3818,
+        "phase1_ms": 173.1837,
+        "phase2_ms": 3.8367,
+        "phase3_ms": 6.3614,
+        "throughput_mevents_per_sec": 545.3104,
+        "throughput_gib_per_sec": 16.2515,
+        "speedup_vs_1t": 3.8382
+      }
+    ]
+  },
+  "part2_8gib_corpus_streaming": {
+    "num_shards": 64,
+    "shard_feature_mib": 128,
+    "total_feature_gib": 8.0,
+    "batch_rows": 4096,
+    "batch_mib": 4,
+    "prefetch_depth": 16,
+    "corpus_write_sec": 10.8845,
+    "corpus_write_gib_per_sec": 0.735,
+    "cold_nvme_nocache_1t_gib_per_sec": 22.1716,
+    "cold_nvme_nocache_8t_gib_per_sec": 54.844,
+    "buffered_copy_1t_gib_per_sec": 6.5805,
+    "baseline_phys_footprint_mib": 162.5161,
+    "temp_corpus_cleaned": true,
+    "thread_sweep_8gib": [
+      {
+        "threads": 1,
+        "zerocopy_mmap_arrow_gib_per_sec": 13.9584,
+        "warm_prefetch_fused_dag_gib_per_sec": 11.6025,
+        "warm_prefetch_fused_wall_sec": 0.6895,
+        "warm_prefetch_first_batch_ms": 1.008,
+        "peak_phys_footprint_mib": 167.0064,
+        "peak_resident_mib": 8420.4219
+      },
+      {
+        "threads": 4,
+        "zerocopy_mmap_arrow_gib_per_sec": 45.0716,
+        "warm_prefetch_fused_dag_gib_per_sec": 27.9962,
+        "warm_prefetch_fused_wall_sec": 0.2858,
+        "warm_prefetch_first_batch_ms": 1.1309,
+        "peak_phys_footprint_mib": 179.3679,
+        "peak_resident_mib": 8486.4219
+      },
+      {
+        "threads": 8,
+        "zerocopy_mmap_arrow_gib_per_sec": 66.2456,
+        "warm_prefetch_fused_dag_gib_per_sec": 33.3714,
+        "warm_prefetch_fused_wall_sec": 0.2397,
+        "warm_prefetch_first_batch_ms": 1.3598,
+        "peak_phys_footprint_mib": 226.2481,
+        "peak_resident_mib": 8271.25
+      },
+      {
+        "threads": 16,
+        "zerocopy_mmap_arrow_gib_per_sec": 86.6188,
+        "warm_prefetch_fused_dag_gib_per_sec": 39.938,
+        "warm_prefetch_fused_wall_sec": 0.2003,
+        "warm_prefetch_first_batch_ms": 1.6357,
+        "peak_phys_footprint_mib": 241.6235,
+        "peak_resident_mib": 8256.5938
+      }
+    ]
+  },
+  "methodology_note": "Part 1 (1M-100M combiner) and Part 2 (8.0 GiB corpus streaming) were measured in isolated processes on Apple M5 Pro (18 cores, 48 GiB) so physical memory footprints are uncontaminated by cross-phase allocator caches."
+}

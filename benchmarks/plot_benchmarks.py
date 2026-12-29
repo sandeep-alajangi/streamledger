@@ -14,6 +14,7 @@ import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SUMMARY_PATH = REPO_ROOT / "benchmarks" / "results" / "summary.json"
+STRESS_PATH = REPO_ROOT / "benchmarks" / "results" / "scale_stress_100m.json"
 ASSETS_DIR = REPO_ROOT / "docs" / "assets"
 
 
@@ -346,12 +347,138 @@ def plot_stall_profiler_attribution(summary: dict) -> None:
     plt.close(fig)
 
 
+def plot_scale_stress_100m(stress: dict) -> None:
+    p1 = stress["part1_lineage_100m_combiner"]
+    p2 = stress["part2_8gib_corpus_streaming"]
+
+    fig, axes = plt.subplots(1, 3, figsize=(16.0, 4.9), dpi=200)
+    fig.patch.set_facecolor("white")
+
+    # Panel 1: 1M -> 100M Combiner Wall Time (log scale)
+    ax = axes[0]
+    sweep = p1["scale_sweep"]
+    x = np.arange(len(sweep))
+    width = 0.36
+    x_labels = [f"{int(pt['num_events'] // 1_000_000)}M\n({pt['raw_bytes']/1e9:.2g} GB)" for pt in sweep]
+    naive_ms = [pt["naive_sort_ms"] for pt in sweep]
+    fast_ms = [pt["three_phase_16t_ms"] for pt in sweep]
+    speedups = [pt["speedup_vs_naive"] for pt in sweep]
+
+    b1 = ax.bar(x - width / 2, naive_ms, width, label="Naive Global Sort", color="#94A3B8", edgecolor="#1E293B", linewidth=0.6)
+    b2 = ax.bar(x + width / 2, fast_ms, width, label="3-Phase Combiner (16T)", color="#059669", edgecolor="#1E293B", linewidth=0.6)
+    _style_ax(ax)
+    ax.set_yscale("log")
+    ax.set_xticks(x)
+    ax.set_xticklabels(x_labels, fontsize=8.5)
+    ax.set_ylabel("Wall Time (ms, log scale — lower is better)", fontsize=9.2)
+    ax.set_title("1M -> 100M Lineage Combiner Scaling", fontsize=11.2, fontweight="bold", pad=10)
+    ax.set_ylim(0.8, max(naive_ms) * 5.0)
+    ax.legend(frameon=False, fontsize=8.3, loc="upper left")
+    for bar, v in zip(b1, naive_ms):
+        lbl = f"{v/1000:.2f}s" if v >= 1000 else f"{v:.0f}ms"
+        ax.text(bar.get_x() + bar.get_width() / 2, v * 1.25, lbl, ha="center", va="bottom", fontsize=7.8, color="#334155")
+    for bar, v, sp in zip(b2, fast_ms, speedups):
+        ax.text(
+            bar.get_x() + bar.get_width() / 2,
+            v * 1.32,
+            f"{v:.1f}ms\n({sp:.0f}x)",
+            ha="center",
+            va="bottom",
+            fontsize=7.8,
+            fontweight="bold",
+            color="#047857",
+        )
+
+    # Panel 2: 100M-Event (3.2 GB) Thread Scaling (M events/s)
+    ax = axes[1]
+    ts = p1["thread_sweep_100m"]
+    t_labels = [f"{pt['threads']}T" for pt in ts]
+    mev_s = [pt["throughput_mevents_per_sec"] for pt in ts]
+    bars = ax.bar(t_labels, mev_s, color=["#93C5FD", "#60A5FA", "#3B82F6", "#1D4ED8"], width=0.52, edgecolor="#1E293B", linewidth=0.6)
+    _style_ax(ax)
+    ax.set_ylabel("Throughput (Million events / sec)", fontsize=9.5)
+    ax.set_xlabel("Worker Threads (Apple M5 Pro 18-Core)", fontsize=9)
+    ax.set_title("100M-Event (3.2 GB) Thread Scaling", fontsize=11.2, fontweight="bold", pad=10)
+    ax.set_ylim(0, max(mev_s) * 1.28)
+    for bar, pt in zip(bars, ts):
+        v = pt["throughput_mevents_per_sec"]
+        ax.text(
+            bar.get_x() + bar.get_width() / 2,
+            v + max(mev_s) * 0.03,
+            f"{v:.0f} M/s\n({pt['total_ms']:.0f} ms)",
+            ha="center",
+            va="bottom",
+            fontsize=8.3,
+            fontweight="bold",
+            color="#0F172A",
+        )
+    ax.annotate(
+        f"100% bit-exact (100K edges)\nMerkle 2,500 shards: {p1['merkle_100m_build_verify_ms']:.1f} ms",
+        xy=(0.04, 0.84),
+        xycoords="axes fraction",
+        fontsize=8.0,
+        fontweight="bold",
+        color="#1E3A8A",
+        bbox=dict(boxstyle="round,pad=0.32", fc="#EFF6FF", ec="#93C5FD"),
+    )
+
+    # Panel 3: 8.0 GiB Multi-Shard Corpus Streaming (64 x 128 MiB SLSHARD1)
+    ax = axes[2]
+    cs = p2["thread_sweep_8gib"]
+    cx = np.arange(len(cs))
+    c_labels = [f"{pt['threads']}T" for pt in cs]
+    mmap_gb = [pt["zerocopy_mmap_arrow_gib_per_sec"] for pt in cs]
+    pref_gb = [pt["warm_prefetch_fused_dag_gib_per_sec"] for pt in cs]
+    buf_gb = p2["buffered_copy_1t_gib_per_sec"]
+
+    c1 = ax.bar(cx - width / 2, mmap_gb, width, label="Zero-Copy Arrow mmap", color="#2563EB", edgecolor="#1E293B", linewidth=0.6)
+    c2 = ax.bar(cx + width / 2, pref_gb, width, label="Warm Prefetch + 5-Stage Fused DAG", color="#059669", edgecolor="#1E293B", linewidth=0.6)
+    ax.axhline(buf_gb, color="#EF4444", linestyle="--", linewidth=1.3, label=f"Buffered Copy 1T ({buf_gb:.1f} GiB/s)")
+    _style_ax(ax)
+    ax.set_xticks(cx)
+    ax.set_xticklabels(c_labels, fontsize=9)
+    ax.set_xlabel("Worker Threads (64 x 128 MiB Shards = 8.0 GiB)", fontsize=9)
+    ax.set_ylabel("Sustained Throughput (GiB/s)", fontsize=9.5)
+    ax.set_title("8.0 GiB Out-of-Core Corpus Streaming", fontsize=11.2, fontweight="bold", pad=10)
+    ax.set_ylim(0, max(mmap_gb) * 1.30)
+    ax.legend(frameon=False, fontsize=7.9, loc="upper left")
+    for bar, v in zip(c1, mmap_gb):
+        ax.text(bar.get_x() + bar.get_width() / 2, v + 1.8, f"{v:.1f}", ha="center", va="bottom", fontsize=8.0, fontweight="bold", color="#1E3A8A")
+    for bar, v in zip(c2, pref_gb):
+        ax.text(bar.get_x() + bar.get_width() / 2, v + 1.8, f"{v:.1f}", ha="center", va="bottom", fontsize=8.0, fontweight="bold", color="#047857")
+    max_fp = cs[-1]["peak_phys_footprint_mib"]
+    delta_fp = max_fp - p2["baseline_phys_footprint_mib"]
+    ax.annotate(
+        f"8,192 MiB corpus -> {max_fp:.0f} MiB phys footprint\n(+{delta_fp:.0f} MiB streaming delta @ depth=16)",
+        xy=(0.03, 0.67),
+        xycoords="axes fraction",
+        fontsize=7.6,
+        fontweight="bold",
+        color="#065F46",
+        bbox=dict(boxstyle="round,pad=0.3", fc="#ECFDF5", ec="#6EE7B7"),
+    )
+
+    fig.suptitle(
+        "StreamLedger High-Scale Stress Suite (Apple M5 Pro · 18 Cores · 48 GiB): 100M-Event Lineage & 8.0 GiB Out-of-Core Corpus",
+        fontsize=12.2,
+        fontweight="bold",
+        y=0.99,
+    )
+    plt.tight_layout(rect=[0, 0, 1, 0.93])
+    out = ASSETS_DIR / "scale_stress_100m.png"
+    fig.savefig(out, dpi=200)
+    plt.close(fig)
+
+
 def main() -> None:
     ASSETS_DIR.mkdir(parents=True, exist_ok=True)
     summary = json.loads(SUMMARY_PATH.read_text(encoding="utf-8"))
     plot_throughput_and_warmstart(summary)
     plot_dag_fusion_and_combiner(summary)
     plot_stall_profiler_attribution(summary)
+    if STRESS_PATH.exists():
+        stress = json.loads(STRESS_PATH.read_text(encoding="utf-8"))
+        plot_scale_stress_100m(stress)
     for png in sorted(ASSETS_DIR.glob("*.png")):
         print(f"Generated {png} ({png.stat().st_size} bytes)")
 

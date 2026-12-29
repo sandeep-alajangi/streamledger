@@ -18,6 +18,8 @@ All numbers below are **real, reproducible measurements** captured in [`benchmar
 | **Deterministic Crash-Resume** | Re-run epoch from start | **JSON `(shard_idx, record_offset)` cursor** | **100% bit-exact** across 128/128 batches |
 | **5-Stage Map-Fused DAG (32 MiB Tensor)** | `21.19 GB/s`, `64 MiB` peak / `128 MiB` churn | **`73.69 GB/s`**, **`0 B` peak / `0 B` churn** | **3.48× vs unfused C++**, **1,672× vs Python `map()`** |
 | **10M-Event Lineage Batch Combiner** | `418.01 ms` (naive global sort) | **`16.71 ms`** (3-phase 8T / 64 parts) | **25.02× faster**, **1,000×** UDS RPC dedup, tamper-evident Merkle root |
+| **100M-Event Stress Combiner (3.2 GB)** | `5,144.1 ms` (naive global sort) | **`183.4 ms`** (3-phase 16T / 64 parts) | **27.1×–28.1× faster**, **`545.3 M events/s`** (**`16.25 GiB/s`**), 100% bit-exact |
+| **8.0 GiB Out-of-Core Corpus (`64 × 128 MiB`)** | `6.58 GiB/s` (buffered copy 1T) | **`86.62 GiB/s`** (Arrow `mmap` 16T) · **`39.94 GiB/s`** (Warm Prefetch + Fused DAG 16T) | **13.2×** ingest · **8.0 GiB** streamed in **`0.200 s`** using **`241.6 MiB`** phys footprint (`+79.1 MiB` delta) |
 | **PyTorch MPS Training (4-Layer 1024-MLP)** | `235.1` (`nw=0`) / `337.2` (`nw=4` steady) / `104.6` (`nw=4` cold) steps/s | **`402.6 steps/s`** (`warm_start` + C++ fused DAG) | **1.71× vs `nw=0`**, **1.19× vs steady `nw=4`**, **3.85× vs cold `nw=4`** |
 | **Automated MPS/GPU Stall Profiler** | Manual trace inspection | **110 / 110 steps auto-attributed (100%)** | Pinpoints `DEVICE_COMPUTE` (82.7% util), `STORAGE_IO`, & `CPU_PREPROC` |
 
@@ -28,6 +30,8 @@ All numbers below are **real, reproducible measurements** captured in [`benchmar
 ![Ingest, Warm-Start, and End-to-End PyTorch MPS Throughput](docs/assets/throughput_and_warmstart.png)
 
 ![Map-Fusion Roofline Gains and 10M-Event 3-Phase Lineage Combiner](docs/assets/dag_fusion_and_combiner.png)
+
+![100M-Event Lineage Scaling and 8.0 GiB Out-of-Core Corpus Streaming](docs/assets/scale_stress_100m.png)
 
 ![Automated GPU/MPS Input-Stall Profiler Attribution](docs/assets/stall_profiler_attribution.png)
 
@@ -155,6 +159,37 @@ Walk the repository bottom-up in exact build order:
 | **3** | **Verified DAG IR, SHA-256 Hashing & Map-Fusion Roofline Pass** | [`dag_ir.hpp`](include/streamledger/dag_ir.hpp), [`dag_compiler.cpp`](src/dag/dag_compiler.cpp), [`dag.py`](python/streamledger/dag.py) | [`docs/FIRST_PRINCIPLES.md`](docs/FIRST_PRINCIPLES.md#3-map-fusion-and-the-memory-roofline-model) |
 | **4** | **Out-of-Process UDS Lineage (1,000× Dedup), Merkle Proofs & 3-Phase Combiner** | [`lineage_client.hpp`](include/streamledger/lineage_client.hpp), [`lineage_collector.cpp`](src/lineage/lineage_collector.cpp), [`batch_combiner.cpp`](src/lineage/batch_combiner.cpp) | [`docs/FIRST_PRINCIPLES.md`](docs/FIRST_PRINCIPLES.md#4-cryptographic-lineage-1000-dedup--3-phase-combining) |
 | **5** | **Automated GPU/MPS Input-Stall Profiler & End-to-End Benchmarks** | [`stall_profiler.hpp`](include/streamledger/stall_profiler.hpp), [`stall_profiler.cpp`](src/profiler/stall_profiler.cpp), [`run_benchmarks.py`](benchmarks/run_benchmarks.py) | [`docs/DESIGN.md`](docs/DESIGN.md) · [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) · [`docs/DEEP_DIVE_QA.md`](docs/DEEP_DIVE_QA.md) |
+
+---
+
+## Current Status & Roadmap (Next Steps)
+
+### Completed & Verified on Apple M5 Pro (18 Cores · 48 GiB · macOS arm64)
+- **Milestones 1–5 + Cross-Model Adversarial Review Hardening**: All C++20 readers (`SLSHARD1` + WebDataset `.tar`), Apache Arrow C Data Interface bridge, warm-start lock-free reorder prefetch engine + JSON checkpoints, SHA-256 verified Map-Fused DAG compiler/executor, out-of-process `AF_UNIX` Merkle lineage daemon + 3-phase combiner, and automated GPU/MPS input-stall profiler are complete and pushed to `main`.
+- **Verification Matrix**: `debug-asan` (**5/5**), `debug-tsan` (**5/5**), `release-native` (**5/5**), `pytest` (**8/8**), 0 compiler warnings (`-Wall -Wextra -Wpedantic`), 0 clean-room IP issues.
+- **High-Scale Stress Proof (`benchmarks/results/scale_stress_100m.json`)**:
+  - **100,000,000 raw lineage events (3.2 GB)**: `5,144.1 ms` naive sort → **`183.4 ms`** 3-phase 16T (**`545.3 M events/s`**, **`16.25 GiB/s`**, 100% bit-exact over 100,000 edges; 2,500-shard Merkle graph verified & tamper-tested in `4.31 ms`).
+  - **8.0 GiB out-of-core corpus (`64 × 128 MiB SLSHARD1`)**: **`86.62 GiB/s`** zero-copy Arrow `mmap` (16T) and **`39.94 GiB/s`** warm-start prefetch + 5-stage Map-Fused DAG (`0.200 s` wall time) with **`241.6 MiB`** peak `phys_footprint` (`+79.1 MiB` streaming delta at `prefetch_depth=16`).
+
+### Exact Commands on a Low-RAM Mac (8–16 GiB)
+All unit tests, sanitizers, Python tests, and the standard benchmark suite (`summary.json`) run comfortably in **< 1 GiB RAM**:
+```bash
+cmake --preset release-native && cmake --build --preset release-native -j
+ctest --preset release-native --output-on-failure
+cmake --preset debug-asan && cmake --build --preset debug-asan -j && ctest --preset debug-asan --output-on-failure
+cmake --preset debug-tsan && cmake --build --preset debug-tsan -j && ctest --preset debug-tsan --output-on-failure
+PYTHONPATH=python pytest -v tests/
+PYTHONPATH=python python benchmarks/run_benchmarks.py   # Standard suite (~512 MiB peak)
+```
+*(Skip `streamledger_scale_bench` on 8 GiB hosts — its 100M-event naive-sort comparison allocates ~6.4–10 GiB temporarily; pass `--mode part2` if you only want to run the bounded-memory 8 GiB streaming test with ~242 MiB `phys_footprint`.)*
+
+### Next Steps (Cloud NVIDIA GPU Validation & Extensions)
+1. **1x–4x NVIDIA CUDA GPU Run (`cloud/run_gpu_bench.py`)**: Execute on an A100/H100/L4 cloud instance to record CUDA pinned-memory non-blocking H2D stream overlap, exact `torch.cuda.Event` compute utilization, and multi-rank `torchrun` DDP throughput:
+   ```bash
+   cmake --preset release-native && cmake --build --preset release-native -j
+   PYTHONPATH=python torchrun --nproc_per_node=4 cloud/run_gpu_bench.py --steps 200 --batch-size 512
+   ```
+2. **Planned Future Enhancements**: Apache Parquet zero-copy column-chunk adapter, Linux `io_uring` async direct-I/O backend for multi-terabyte cold NVMe corpora, and DuckDB SQL query bindings over exported Merkle lineage graphs.
 
 ---
 

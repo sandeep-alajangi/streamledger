@@ -90,9 +90,12 @@ set_target_properties(streamledger_c PROPERTIES
 add_executable(streamledger_lineage_daemon src/lineage/lineage_daemon_main.cpp)
 target_link_libraries(streamledger_lineage_daemon PRIVATE streamledger_core streamledger_compile_opts)
 
-# Native C++20 benchmark suite
+# Native C++20 benchmark suites
 add_executable(streamledger_bench benchmarks/streamledger_bench.cpp)
 target_link_libraries(streamledger_bench PRIVATE streamledger_core streamledger_compile_opts)
+
+add_executable(streamledger_scale_bench benchmarks/scale_stress_bench.cpp)
+target_link_libraries(streamledger_scale_bench PRIVATE streamledger_core streamledger_compile_opts)
 
 if(STREAMLEDGER_BUILD_TESTS)
   enable_testing()
