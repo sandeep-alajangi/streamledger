@@ -124,6 +124,36 @@ SL_TEST(slshard_detects_payload_crc_corruption) {
   fs::remove(path);
 }
 
+SL_TEST(slshard_rejects_unaligned_and_overlapping_headers) {
+  const auto path = temp_file_path("bad_hdr.slshard");
+  std::vector<float> features(8 * 4, 1.0F);
+  std::vector<int64_t> labels(8, 2);
+  streamledger::ShardWriter::write_float32_shard(path.string(), 8, 4, features, labels);
+
+  auto rewrite_header = [&](auto mutator) {
+    std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary);
+    streamledger::ShardHeader hdr{};
+    f.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
+    mutator(hdr);
+    hdr.header_crc32 =
+        streamledger::Crc32::compute(&hdr, offsetof(streamledger::ShardHeader, header_crc32));
+    f.seekp(0);
+    f.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+    f.flush();
+  };
+
+  // Case 1: unaligned features_offset (not 64B aligned)
+  rewrite_header([](streamledger::ShardHeader& h) { h.features_offset += 4; });
+  SL_EXPECT_THROWS(streamledger::MmapShardReader::open(path.string(), false));
+
+  // Case 2: overlapping features and labels sections
+  streamledger::ShardWriter::write_float32_shard(path.string(), 8, 4, features, labels);
+  rewrite_header([](streamledger::ShardHeader& h) { h.labels_offset = h.features_offset; });
+  SL_EXPECT_THROWS(streamledger::MmapShardReader::open(path.string(), false));
+
+  fs::remove(path);
+}
+
 SL_TEST(webdataset_tar_roundtrip_and_arrow_export) {
   const auto path = temp_file_path("samples.tar");
   std::vector<streamledger::WebDatasetTarWriter::SampleInput> inputs;

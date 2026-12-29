@@ -1,6 +1,7 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -110,15 +111,88 @@ SL_TEST(map_fusion_equivalence_and_peak_ram_savings) {
   }
   SL_EXPECT_TRUE(max_diff < 1e-5F);
 
-  // Verify dramatic peak intermediate host RAM & DRAM pass savings:
-  // Unfused allocates 4 intermediate buffers (4 * N * 4 bytes), 5 memory passes.
-  // Fused allocates 0 intermediate buffers, 1 memory pass!
+  // Verify realistic ping-pong intermediate host RAM & DRAM pass savings:
+  // Unfused allocates 4 intermediate buffers sequentially (total churn = 4 * buf_bytes)
+  // holding at most 2 live simultaneously (peak = 2 * buf_bytes) across 5 memory passes.
+  // Fused allocates 0 intermediate buffers (peak = 0, total = 0) in 1 memory pass!
   const uint64_t buf_bytes = static_cast<uint64_t>(input.size() * sizeof(float));
-  SL_EXPECT_EQ(m_unfused.peak_intermediate_bytes, 4ULL * buf_bytes);
+  SL_EXPECT_EQ(m_unfused.peak_intermediate_bytes, 2ULL * buf_bytes);
+  SL_EXPECT_EQ(m_unfused.total_allocated_bytes, 4ULL * buf_bytes);
   SL_EXPECT_EQ(m_unfused.num_memory_passes, 5ULL);
   SL_EXPECT_EQ(m_fused.peak_intermediate_bytes, 0ULL);
   SL_EXPECT_EQ(m_fused.total_allocated_bytes, 0ULL);
   SL_EXPECT_EQ(m_fused.num_memory_passes, 1ULL);
+}
+
+SL_TEST(disjoint_consecutive_clip_fusion_exact) {
+  std::vector<float> input{-10.0F, 0.0F, 0.5F, 1.0F, 2.5F, 10.0F};
+  std::vector<float> out_u(input.size()), out_f(input.size());
+
+  // Case 1: clip(0, 1) -> clip(2, 3) MUST yield 2.0 everywhere!
+  {
+    streamledger::DagGraph g;
+    g.ops = {streamledger::DagOp::clip(0.0F, 1.0F),
+             streamledger::DagOp::clip(2.0F, 3.0F)};
+    auto c = streamledger::DagCompiler::compile(g, true);
+    streamledger::DagExecutor::execute_unfused(g, input.data(), out_u.data(), input.size(), 1);
+    streamledger::DagExecutor::execute_fused(c, input.data(), out_f.data(), input.size(), 1);
+    for (size_t i = 0; i < input.size(); ++i) {
+      SL_EXPECT_NEAR(out_u[i], 2.0F, 1e-6);
+      SL_EXPECT_NEAR(out_f[i], 2.0F, 1e-6);
+    }
+  }
+
+  // Case 2: clip(5, 6) -> clip(2, 3) MUST yield 3.0 everywhere!
+  {
+    streamledger::DagGraph g;
+    g.ops = {streamledger::DagOp::clip(5.0F, 6.0F),
+             streamledger::DagOp::clip(2.0F, 3.0F)};
+    auto c = streamledger::DagCompiler::compile(g, true);
+    streamledger::DagExecutor::execute_unfused(g, input.data(), out_u.data(), input.size(), 1);
+    streamledger::DagExecutor::execute_fused(c, input.data(), out_f.data(), input.size(), 1);
+    for (size_t i = 0; i < input.size(); ++i) {
+      SL_EXPECT_NEAR(out_u[i], 3.0F, 1e-6);
+      SL_EXPECT_NEAR(out_f[i], 3.0F, 1e-6);
+    }
+  }
+}
+
+SL_TEST(affine_clip_relu_nan_equivalence) {
+  streamledger::DagGraph g;
+  g.ops = {
+      streamledger::DagOp::scale(2.0F),
+      streamledger::DagOp::offset(1.0F),
+      streamledger::DagOp::clip(-2.0F, 5.0F),
+      streamledger::DagOp::relu(),
+  };
+  auto c = streamledger::DagCompiler::compile(g, true);
+
+  const float nan_v = std::numeric_limits<float>::quiet_NaN();
+  const float inf_v = std::numeric_limits<float>::infinity();
+  std::vector<float> input{nan_v, -inf_v, inf_v, -10.0F, -0.25F, 0.0F, 1.5F, 10.0F};
+  std::vector<float> out_u(input.size()), out_f(input.size());
+  streamledger::DagExecutor::execute_unfused(g, input.data(), out_u.data(), input.size(), 1);
+  streamledger::DagExecutor::execute_fused(c, input.data(), out_f.data(), input.size(), 1);
+
+  for (size_t i = 0; i < input.size(); ++i) {
+    SL_EXPECT_TRUE(!std::isnan(out_u[i]));
+    SL_EXPECT_TRUE(!std::isnan(out_f[i]));
+    SL_EXPECT_NEAR(out_u[i], out_f[i], 1e-6);
+  }
+  // Specifically verify NaN maps to 0.0F in both paths.
+  SL_EXPECT_NEAR(out_f[0], 0.0F, 1e-6);
+}
+
+SL_TEST(dag_untrusted_json_and_binary_hardening) {
+  // Trailing garbage in JSON must be rejected.
+  SL_EXPECT_THROWS(streamledger::DagGraph::from_json(
+      "{\"name\":\"x\",\"ops\":[],\"version\":1} trailing"));
+  // Invalid binary op count must be rejected without OOM.
+  std::vector<uint8_t> bad_bin = {'S', 'L', 'D', 'A', 'G', '1',
+                                  1, 0, 0, 0,  // version 1
+                                  0, 0, 0, 0,  // name len 0
+                                  0xFF, 0xFF, 0xFF, 0x7F};  // absurd op count
+  SL_EXPECT_THROWS(streamledger::DagGraph::from_binary(bad_bin.data(), bad_bin.size()));
 }
 
 SL_TEST(map_fusion_respects_rowwise_reduction_barrier) {

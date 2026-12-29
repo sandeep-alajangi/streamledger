@@ -7,6 +7,8 @@ import time
 from pathlib import Path
 
 import numpy as np
+import pyarrow as pa
+import pytest
 
 from streamledger import (
     PrefetchIterator,
@@ -47,9 +49,12 @@ def test_python_dag_dsl_equivalence_fusion_and_ram_savings() -> None:
     np.testing.assert_allclose(out_fused, out_unfused, atol=1e-5, rtol=1e-5)
     np.testing.assert_allclose(out_fused, out_py, atol=1e-5, rtol=1e-5)
 
-    # Peak intermediate RAM must drop to 0 bytes with Map-Fusion!
-    assert m_unfused.peak_intermediate_bytes == 4 * data.nbytes
+    # Peak intermediate RAM must drop from 2*N (ping-pong) to 0 bytes with Map-Fusion,
+    # and total allocated intermediate churn drops from 4*N to 0 bytes!
+    assert m_unfused.peak_intermediate_bytes == 2 * data.nbytes
+    assert m_unfused.total_allocated_bytes == 4 * data.nbytes
     assert m_fused.peak_intermediate_bytes == 0
+    assert m_fused.total_allocated_bytes == 0
     assert m_fused.num_memory_passes == 1
     assert m_unfused.num_memory_passes == 5
 
@@ -107,3 +112,62 @@ def test_python_dag_arrow_batch_and_prefetch_integration(tmp_path: Path) -> None
     del rb_in, rb_out, out_np, lbl_np, f_np, l_np
     gc.collect()
     assert live_arrow_buffers() == base_bufs
+
+
+def test_arrow_batch_slice_offsets_empty_and_dtype_validation(tmp_path: Path) -> None:
+    shard_path = tmp_path / "slice_test.slshard"
+    rng = np.random.default_rng(17)
+    feats = rng.uniform(-5.0, 20.0, size=(64, 16)).astype(np.float32)
+    lbls = np.arange(100, 164, dtype=np.int64)
+    write_float32_shard(shard_path, feats, lbls)
+
+    dag = TransformDAG("slice_dag").scale(2.0).offset(-1.0)
+    expected = feats * 2.0 - 1.0
+
+    with ShardReader(shard_path) as reader, dag.compile(fuse=True) as compiled:
+        rb = reader.read_batch_arrow(0, 64)
+
+        # 1. Non-zero slice offset: rb.slice(10, 5) MUST transform rows [10..15)
+        sliced = rb.slice(10, 5)
+        out_slice = compiled.execute_arrow_batch(sliced, fused=True)
+        out_f = out_slice.column("features").values.to_numpy(zero_copy_only=True).reshape(5, 16)
+        out_l = out_slice.column("labels").to_numpy(zero_copy_only=True)
+        np.testing.assert_allclose(out_f, expected[10:15], atol=1e-5)
+        np.testing.assert_array_equal(out_l, lbls[10:15])
+
+        # 2. Empty slice rb.slice(0, 0) MUST preserve list_size == 16
+        empty_slice = rb.slice(0, 0)
+        out_empty = compiled.execute_arrow_batch(empty_slice, fused=True)
+        assert out_empty.num_rows == 0
+        assert out_empty.column("features").type.list_size == 16
+
+        # 3. Wrong dtype (float64 features) MUST raise
+        bad_flat = pa.array(np.zeros(4 * 16, dtype=np.float64))
+        bad_fsl = pa.FixedSizeListArray.from_arrays(bad_flat, 16)
+        bad_rb = pa.RecordBatch.from_arrays(
+            [bad_fsl, pa.array(np.arange(4, dtype=np.int64))],
+            names=["features", "labels"],
+        )
+        with pytest.raises(RuntimeError, match="float32"):
+            compiled.execute_arrow_batch(bad_rb, fused=True)
+
+        # 4. Wrong labels dtype (int32) MUST raise
+        ok_flat = pa.array(np.zeros(4 * 16, dtype=np.float32))
+        ok_fsl = pa.FixedSizeListArray.from_arrays(ok_flat, 16)
+        bad_lbl_rb = pa.RecordBatch.from_arrays(
+            [ok_fsl, pa.array(np.arange(4, dtype=np.int32))],
+            names=["features", "labels"],
+        )
+        with pytest.raises(RuntimeError, match="int64"):
+            compiled.execute_arrow_batch(bad_lbl_rb, fused=True)
+
+    # 5. Disjoint clip composition & NaN param rejection in Python DSL
+    with pytest.raises(ValueError, match="finite"):
+        TransformDAG("nan_reject").scale(float("nan"))
+
+    disjoint_dag = TransformDAG("disjoint").clip(0.0, 1.0).clip(2.0, 3.0)
+    with disjoint_dag.compile(fuse=True) as c_disj:
+        arr = np.array([[-5.0, 0.5], [1.5, 10.0]], dtype=np.float32)
+        out_d, _ = c_disj.execute(arr, fused=True)
+        np.testing.assert_allclose(out_d, np.full_like(arr, 2.0), atol=1e-6)
+

@@ -297,7 +297,10 @@ def write_float32_shard(
 class ShardReader:
     """Zero-copy mmap reader for SLSHARD1 files over the Apache Arrow C Data Interface."""
 
+    _handle: Optional[int] = None
+
     def __init__(self, path: str | Path, verify_payload_crc: bool = True) -> None:
+        self._handle = None
         self._lib = get_lib()
         self._path = str(path)
         self._handle = self._lib.sl_shard_open(
@@ -411,7 +414,10 @@ class ShardReader:
 class WebDatasetReader:
     """Zero-copy mmap reader for POSIX ustar WebDataset `.tar` shards."""
 
+    _handle: Optional[int] = None
+
     def __init__(self, path: str | Path) -> None:
+        self._handle = None
         self._lib = get_lib()
         self._path = str(path)
         self._handle = self._lib.sl_wds_open(self._path.encode("utf-8"))
@@ -481,6 +487,8 @@ class WebDatasetReader:
 class PrefetchIterator:
     """Python wrapper around C++20 warm-start async PrefetchEngine with JSON checkpoints."""
 
+    _handle: Optional[int] = None
+
     def __init__(
         self,
         shard_paths: Sequence[str | Path],
@@ -498,6 +506,7 @@ class PrefetchIterator:
         dag_json: Optional[str] = None,
         enable_fusion: bool = True,
     ) -> None:
+        self._handle = None
         self._lib = get_lib()
         encoded: List[bytes] = [str(p).encode("utf-8") for p in shard_paths]
         c_paths = (ctypes.c_char_p * len(encoded))(*encoded)

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import math
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -78,7 +79,10 @@ class DagExecTelemetry:
 class CompiledTransformDAG:
     """Handle to a compiled & Map-Fused native C++20 preprocessing DAG."""
 
+    _handle: Optional[int] = None
+
     def __init__(self, dag_json: str, enable_fusion: bool = True) -> None:
+        self._handle = None
         self._lib = get_lib()
         _ensure_dag_bindings(self._lib)
         self._dag_json = dag_json
@@ -224,21 +228,31 @@ class TransformDAG:
     def _append(self, op: Dict[str, Any]) -> "TransformDAG":
         return TransformDAG(self._name, self._version, self._ops + [op])
 
+    def _require_finite(self, name: str, val: float) -> float:
+        f = float(val)
+        if not math.isfinite(f):
+            raise ValueError(f"{name} must be finite (non-NaN/Inf), got {val}")
+        return f
+
     def scale(self, factor: float) -> "TransformDAG":
-        return self._append({"op": "scale", "param0": float(factor), "param1": 0.0})
+        return self._append({"op": "scale", "param0": self._require_finite("factor", factor), "param1": 0.0})
 
     def offset(self, bias: float) -> "TransformDAG":
-        return self._append({"op": "offset", "param0": float(bias), "param1": 0.0})
+        return self._append({"op": "offset", "param0": self._require_finite("bias", bias), "param1": 0.0})
 
     def normalize(self, mean: float, std: float) -> "TransformDAG":
-        if std <= 0.0:
+        m = self._require_finite("mean", mean)
+        s = self._require_finite("std", std)
+        if s <= 0.0:
             raise ValueError("std must be > 0")
-        return self._append({"op": "normalize", "param0": float(mean), "param1": float(std)})
+        return self._append({"op": "normalize", "param0": m, "param1": s})
 
     def clip(self, min_val: float, max_val: float) -> "TransformDAG":
-        if min_val > max_val:
+        lo = self._require_finite("min_val", min_val)
+        hi = self._require_finite("max_val", max_val)
+        if lo > hi:
             raise ValueError("min_val must be <= max_val")
-        return self._append({"op": "clip", "param0": float(min_val), "param1": float(max_val)})
+        return self._append({"op": "clip", "param0": lo, "param1": hi})
 
     def relu(self) -> "TransformDAG":
         return self._append({"op": "relu", "param0": 0.0, "param1": 0.0})
@@ -247,13 +261,14 @@ class TransformDAG:
         return self._append({"op": "log1p", "param0": 0.0, "param1": 0.0})
 
     def row_l2_norm(self, eps: float = 1e-6) -> "TransformDAG":
-        if eps <= 0.0:
+        e = self._require_finite("eps", eps)
+        if e <= 0.0:
             raise ValueError("eps must be > 0")
-        return self._append({"op": "row_l2_norm", "param0": float(eps), "param1": 0.0})
+        return self._append({"op": "row_l2_norm", "param0": e, "param1": 0.0})
 
     def to_json(self) -> str:
         payload = {"name": self._name, "ops": self._ops, "version": self._version}
-        return json.dumps(payload, separators=(",", ":"), sort_keys=True)
+        return json.dumps(payload, separators=(",", ":"), sort_keys=True, allow_nan=False)
 
     def compile(self, fuse: bool = True) -> CompiledTransformDAG:
         return CompiledTransformDAG(self.to_json(), enable_fusion=fuse)

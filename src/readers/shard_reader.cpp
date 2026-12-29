@@ -221,9 +221,14 @@ void ShardWriter::write_shard(const std::string& path,
   if (elem_size == 0) {
     throw std::invalid_argument("Unsupported DType");
   }
-  const uint64_t features_bytes =
-      num_records * static_cast<uint64_t>(feature_dim) * static_cast<uint64_t>(elem_size);
-  const uint64_t labels_bytes = num_records * sizeof(int64_t);
+  uint64_t total_elems = 0;
+  uint64_t features_bytes = 0;
+  uint64_t labels_bytes = 0;
+  if (__builtin_mul_overflow(num_records, static_cast<uint64_t>(feature_dim), &total_elems) ||
+      __builtin_mul_overflow(total_elems, static_cast<uint64_t>(elem_size), &features_bytes) ||
+      __builtin_mul_overflow(num_records, static_cast<uint64_t>(sizeof(int64_t)), &labels_bytes)) {
+    throw std::overflow_error("SLSHARD payload size overflow");
+  }
 
   if (num_records > 0 && (features_data == nullptr || labels_data == nullptr)) {
     throw std::invalid_argument("features_data and labels_data must be non-null");
@@ -315,19 +320,44 @@ std::unique_ptr<MmapShardReader> MmapShardReader::open(const std::string& path,
     throw std::runtime_error("Unsupported dtype in '" + path + "'");
   }
 
-  const uint64_t expected_feat_bytes =
-      header.num_records * static_cast<uint64_t>(header.feature_dim) * elem_size;
-  const uint64_t expected_lbl_bytes = header.num_records * sizeof(int64_t);
+  uint64_t expected_elems = 0;
+  uint64_t expected_feat_bytes = 0;
+  uint64_t expected_lbl_bytes = 0;
+  if (__builtin_mul_overflow(header.num_records,
+                             static_cast<uint64_t>(header.feature_dim),
+                             &expected_elems) ||
+      __builtin_mul_overflow(expected_elems, static_cast<uint64_t>(elem_size),
+                             &expected_feat_bytes) ||
+      __builtin_mul_overflow(header.num_records,
+                             static_cast<uint64_t>(sizeof(int64_t)),
+                             &expected_lbl_bytes)) {
+    throw std::runtime_error("SLSHARD header size multiplication overflow in '" + path + "'");
+  }
   if (header.features_bytes != expected_feat_bytes ||
       header.labels_bytes != expected_lbl_bytes) {
     throw std::runtime_error("SLSHARD payload byte count inconsistency in '" + path + "'");
   }
 
+  // Enforce alignment, header separation, EOF bounds, and non-overlapping sections.
+  if (header.features_offset < sizeof(ShardHeader) ||
+      header.labels_offset < sizeof(ShardHeader)) {
+    throw std::runtime_error("SLSHARD payload overlaps header in '" + path + "'");
+  }
+  if ((header.features_offset % kSectionAlign) != 0 ||
+      (header.labels_offset % kSectionAlign) != 0) {
+    throw std::runtime_error("SLSHARD payload section not 64-byte aligned in '" + path + "'");
+  }
   if (header.features_offset > region->size() ||
       header.features_bytes > region->size() - header.features_offset ||
       header.labels_offset > region->size() ||
       header.labels_bytes > region->size() - header.labels_offset) {
     throw std::runtime_error("SLSHARD payload extends past EOF in '" + path + "'");
+  }
+  const uint64_t feat_end = header.features_offset + header.features_bytes;
+  const uint64_t lbl_end = header.labels_offset + header.labels_bytes;
+  if (header.features_bytes > 0 && header.labels_bytes > 0 &&
+      !(feat_end <= header.labels_offset || lbl_end <= header.features_offset)) {
+    throw std::runtime_error("SLSHARD features and labels sections overlap in '" + path + "'");
   }
 
   if (verify_payload_crc) {
@@ -381,8 +411,12 @@ void MmapShardReader::export_features_arrow(uint64_t start_row,
   const int64_t num_elems =
       static_cast<int64_t>(count * static_cast<uint64_t>(header_.feature_dim));
   const void* ptr = features_ptr(start_row);
-  arrow::make_primitive_schema(dtype_arrow_format(dtype()), "features", 0, out_schema);
-  arrow::make_primitive_array(num_elems, ptr, region_, out_array);
+  arrow::ScopedArrowSchema s;
+  arrow::ScopedArrowArray a;
+  arrow::make_primitive_schema(dtype_arrow_format(dtype()), "features", 0, s.get());
+  arrow::make_primitive_array(num_elems, ptr, region_, a.get());
+  *out_schema = s.release_to_caller();
+  *out_array = a.release_to_caller();
 }
 
 void MmapShardReader::export_labels_arrow(uint64_t start_row,
@@ -391,8 +425,12 @@ void MmapShardReader::export_labels_arrow(uint64_t start_row,
                                           ArrowSchema* out_schema) const {
   validate_slice(start_row, count);
   const void* ptr = labels_ptr(start_row);
-  arrow::make_primitive_schema("l", "labels", 0, out_schema);
-  arrow::make_primitive_array(static_cast<int64_t>(count), ptr, region_, out_array);
+  arrow::ScopedArrowSchema s;
+  arrow::ScopedArrowArray a;
+  arrow::make_primitive_schema("l", "labels", 0, s.get());
+  arrow::make_primitive_array(static_cast<int64_t>(count), ptr, region_, a.get());
+  *out_schema = s.release_to_caller();
+  *out_array = a.release_to_caller();
 }
 
 void MmapShardReader::export_batch_arrow(uint64_t start_row,
@@ -401,38 +439,45 @@ void MmapShardReader::export_batch_arrow(uint64_t start_row,
                                          ArrowSchema* out_schema) const {
   validate_slice(start_row, count);
 
-  // Build "features" column: FixedSizeList<dtype, feature_dim> backed by zero-copy mmap slice.
-  ArrowSchema item_schema{};
-  arrow::make_primitive_schema(dtype_arrow_format(dtype()), "item", 0, &item_schema);
-  ArrowSchema features_schema{};
+  // Use RAII guards across every intermediate schema/array for strong exception safety.
+  arrow::ScopedArrowSchema item_schema;
+  arrow::make_primitive_schema(dtype_arrow_format(dtype()), "item", 0, item_schema.get());
+  arrow::ScopedArrowSchema features_schema;
   arrow::make_fixed_size_list_schema(
-      "features", static_cast<int32_t>(header_.feature_dim), std::move(item_schema),
-      &features_schema);
+      "features", static_cast<int32_t>(header_.feature_dim),
+      item_schema.release_to_caller(), features_schema.get());
 
-  ArrowArray flat_features{};
+  arrow::ScopedArrowArray flat_features;
   const int64_t num_elems =
       static_cast<int64_t>(count * static_cast<uint64_t>(header_.feature_dim));
-  arrow::make_primitive_array(num_elems, features_ptr(start_row), region_, &flat_features);
-  ArrowArray features_array{};
+  arrow::make_primitive_array(num_elems, features_ptr(start_row), region_, flat_features.get());
+  arrow::ScopedArrowArray features_array;
   arrow::make_fixed_size_list_array(
-      static_cast<int64_t>(count), std::move(flat_features), &features_array);
+      static_cast<int64_t>(count), flat_features.release_to_caller(), features_array.get());
 
-  // Build "labels" column: Int64 backed by zero-copy mmap slice.
-  ArrowSchema labels_schema{};
-  arrow::make_primitive_schema("l", "labels", 0, &labels_schema);
-  ArrowArray labels_array{};
+  arrow::ScopedArrowSchema labels_schema;
+  arrow::make_primitive_schema("l", "labels", 0, labels_schema.get());
+  arrow::ScopedArrowArray labels_array;
   arrow::make_primitive_array(
-      static_cast<int64_t>(count), labels_ptr(start_row), region_, &labels_array);
+      static_cast<int64_t>(count), labels_ptr(start_row), region_, labels_array.get());
 
   std::vector<ArrowSchema> child_schemas;
-  child_schemas.push_back(features_schema);
-  child_schemas.push_back(labels_schema);
-  arrow::make_struct_schema("", std::move(child_schemas), out_schema);
+  child_schemas.reserve(2);
+  child_schemas.push_back(features_schema.release_to_caller());
+  child_schemas.push_back(labels_schema.release_to_caller());
+  arrow::ScopedArrowSchema struct_schema;
+  arrow::make_struct_schema("", std::move(child_schemas), struct_schema.get());
 
   std::vector<ArrowArray> child_arrays;
-  child_arrays.push_back(features_array);
-  child_arrays.push_back(labels_array);
-  arrow::make_struct_array(static_cast<int64_t>(count), std::move(child_arrays), out_array);
+  child_arrays.reserve(2);
+  child_arrays.push_back(features_array.release_to_caller());
+  child_arrays.push_back(labels_array.release_to_caller());
+  arrow::ScopedArrowArray struct_array;
+  arrow::make_struct_array(static_cast<int64_t>(count), std::move(child_arrays),
+                           struct_array.get());
+
+  *out_schema = struct_schema.release_to_caller();
+  *out_array = struct_array.release_to_caller();
 }
 
 // ============================================================================
@@ -486,6 +531,9 @@ std::unique_ptr<WebDatasetTarReader> WebDatasetTarReader::open(const std::string
     const uint32_t computed_cksum = compute_tar_header_checksum(hdr);
     if (stored_cksum != computed_cksum) {
       throw std::runtime_error("Invalid POSIX tar header checksum in '" + path + "'");
+    }
+    if (std::memcmp(hdr + 257, "ustar", 5) != 0) {
+      throw std::runtime_error("Unsupported non-ustar tar magic in '" + path + "'");
     }
 
     const std::string prefix = read_tar_string(hdr + 345, 155);
@@ -560,10 +608,14 @@ void WebDatasetTarReader::export_sample_arrow(uint64_t index,
                                               ArrowArray* out_array,
                                               ArrowSchema* out_schema) const {
   const auto& s = sample_info(index);
-  arrow::make_primitive_schema("C", "payload", 0, out_schema);
+  arrow::ScopedArrowSchema sc;
+  arrow::ScopedArrowArray arr;
+  arrow::make_primitive_schema("C", "payload", 0, sc.get());
   arrow::make_primitive_array(static_cast<int64_t>(s.payload_size),
                               region_->data() + s.payload_offset,
-                              region_, out_array);
+                              region_, arr.get());
+  *out_schema = sc.release_to_caller();
+  *out_array = arr.release_to_caller();
 }
 
 void WebDatasetTarReader::export_batch_arrow(uint64_t start,
@@ -621,31 +673,45 @@ void WebDatasetTarReader::export_batch_arrow(uint64_t start,
     labels[i] = s.label;
   }
 
-  ArrowSchema key_schema{};
-  arrow::make_primitive_schema("u", "key", 0, &key_schema);
-  ArrowArray key_array{};
+  arrow::ScopedArrowSchema key_schema;
+  arrow::make_primitive_schema("u", "key", 0, key_schema.get());
+  arrow::ScopedArrowArray key_array;
   arrow::make_varlen_array(
       static_cast<int64_t>(count), key_offsets_buf->data(), key_data_buf->data(),
-      {key_offsets_buf, key_data_buf}, &key_array);
+      {key_offsets_buf, key_data_buf}, key_array.get());
 
-  ArrowSchema payload_schema{};
-  arrow::make_primitive_schema("Z", "payload", 0, &payload_schema);
-  ArrowArray payload_array{};
+  arrow::ScopedArrowSchema payload_schema;
+  arrow::make_primitive_schema("Z", "payload", 0, payload_schema.get());
+  arrow::ScopedArrowArray payload_array;
   arrow::make_varlen_array(
       static_cast<int64_t>(count), payload_offsets_buf->data(), payload_data_buf->data(),
-      {payload_offsets_buf, payload_data_buf}, &payload_array);
+      {payload_offsets_buf, payload_data_buf}, payload_array.get());
 
-  ArrowSchema label_schema{};
-  arrow::make_primitive_schema("l", "label", 0, &label_schema);
-  ArrowArray label_array{};
+  arrow::ScopedArrowSchema label_schema;
+  arrow::make_primitive_schema("l", "label", 0, label_schema.get());
+  arrow::ScopedArrowArray label_array;
   arrow::make_primitive_array(
-      static_cast<int64_t>(count), labels_buf->data(), labels_buf, &label_array);
+      static_cast<int64_t>(count), labels_buf->data(), labels_buf, label_array.get());
 
-  std::vector<ArrowSchema> child_schemas{key_schema, payload_schema, label_schema};
-  arrow::make_struct_schema("", std::move(child_schemas), out_schema);
+  std::vector<ArrowSchema> child_schemas;
+  child_schemas.reserve(3);
+  child_schemas.push_back(key_schema.release_to_caller());
+  child_schemas.push_back(payload_schema.release_to_caller());
+  child_schemas.push_back(label_schema.release_to_caller());
+  arrow::ScopedArrowSchema struct_schema;
+  arrow::make_struct_schema("", std::move(child_schemas), struct_schema.get());
 
-  std::vector<ArrowArray> child_arrays{key_array, payload_array, label_array};
-  arrow::make_struct_array(static_cast<int64_t>(count), std::move(child_arrays), out_array);
+  std::vector<ArrowArray> child_arrays;
+  child_arrays.reserve(3);
+  child_arrays.push_back(key_array.release_to_caller());
+  child_arrays.push_back(payload_array.release_to_caller());
+  child_arrays.push_back(label_array.release_to_caller());
+  arrow::ScopedArrowArray struct_array;
+  arrow::make_struct_array(static_cast<int64_t>(count), std::move(child_arrays),
+                           struct_array.get());
+
+  *out_schema = struct_schema.release_to_caller();
+  *out_array = struct_array.release_to_caller();
 }
 
 }  // namespace streamledger

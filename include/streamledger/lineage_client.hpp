@@ -4,8 +4,11 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <mutex>
 #include <optional>
+#include <set>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -203,13 +206,13 @@ class LineageCollectorServer {
     std::string dag_logical_hash;
     std::string dag_physical_hash;
     std::unordered_map<std::string, ShardManifest> shards;
+    std::unordered_set<std::string> shard_dag_edges;
     std::string checkpoint_id;
     std::string checkpoint_payload_hash;
     uint64_t checkpoint_batches_consumed{0};
   };
 
   void serve_loop();
-  void handle_client_fd(int client_fd);
   void ingest_event(const LineageWireEvent& ev);
 
   std::string socket_path_;
@@ -238,6 +241,8 @@ class LineageClient {
     uint64_t emitted_rpc_events{0};
     uint64_t deduplicated_reads{0};
     uint64_t dropped_ring_full{0};
+    uint64_t flushed_events{0};
+    uint64_t failed_send_events{0};
     double dedup_ratio{1.0};
   };
 
@@ -278,21 +283,24 @@ class LineageClient {
 
  private:
   void flusher_loop();
-  void send_batch_over_uds(const std::vector<LineageWireEvent>& batch);
+  bool send_batch_over_uds(const std::vector<LineageWireEvent>& batch);
 
+  uint64_t client_instance_id_{0};
   std::string socket_path_;
   std::string job_id_;
   std::string dispatcher_id_;
 
   SpscRingBuffer<LineageWireEvent> ring_;
-  std::mutex dedup_mutex_;
-  std::unordered_set<std::string> registered_keys_;
+  mutable std::shared_mutex dedup_mutex_;
+  // Transparent-lookup nested map: shard_id -> set<dag_logical_hash> (zero alloc on hot read).
+  std::map<std::string, std::set<std::string, std::less<>>, std::less<>> registered_shards_;
 
   std::atomic<uint64_t> total_worker_reads_{0};
   std::atomic<uint64_t> emitted_rpc_events_{0};
   std::atomic<uint64_t> deduplicated_reads_{0};
   std::atomic<uint64_t> dropped_ring_full_{0};
   std::atomic<uint64_t> flushed_events_{0};
+  std::atomic<uint64_t> failed_send_events_{0};
   std::atomic<bool> stop_{false};
 
   std::thread flusher_thread_;

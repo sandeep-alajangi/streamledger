@@ -1,7 +1,11 @@
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <thread>
 #include <vector>
@@ -203,6 +207,91 @@ SL_TEST(three_phase_combiner_exact_equivalence_and_dedup) {
   // Verify Phase 1 pre-dedup dramatically reduced shuffled volume.
   SL_EXPECT_TRUE(fast_prof.post_phase1_entries < kEvents / 50);
   SL_EXPECT_NEAR(fast_prof.dedup_ratio, 400.0, 1e-6);
+}
+
+SL_TEST(uds_collector_stop_does_not_deadlock_on_idle_client) {
+  const std::string sock = unique_sock_path("idle_cli");
+  streamledger::LineageCollectorServer collector(sock);
+  collector.start();
+
+  auto connect_raw = [&]() -> int {
+    int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    SL_EXPECT_TRUE(fd >= 0);
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::strncpy(addr.sun_path, sock.c_str(), sizeof(addr.sun_path) - 1);
+    SL_EXPECT_EQ(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
+    return fd;
+  };
+
+  // Client 1: completely idle connection (sends nothing).
+  const int idle_fd = connect_raw();
+  // Client 2: partial frame header (sends only 2 of 4 length bytes).
+  const int partial_fd = connect_raw();
+  const uint8_t two_bytes[2] = {0x10, 0x00};
+  SL_EXPECT_EQ(::send(partial_fd, two_bytes, 2, 0), 2);
+
+  // Client 3: legitimate LineageClient must STILL succeed concurrently!
+  {
+    streamledger::LineageClient client(sock, "job_concurrent", "disp_0");
+    std::vector<streamledger::ShardManifest> manifests{{"shard_a", 100, 0x1234U}};
+    const std::string dag_h = streamledger::Sha256::hash_hex("dag_concurrent");
+    SL_EXPECT_EQ(client.register_iterator_init("ds_c", manifests, dag_h, dag_h), 1U);
+    client.flush();
+    const auto st = client.stats();
+    SL_EXPECT_EQ(st.flushed_events, 1U);
+    SL_EXPECT_EQ(st.failed_send_events, 0U);
+    client.shutdown();
+  }
+  SL_EXPECT_EQ(collector.unique_shard_registrations(), 1U);
+
+  // Stopping server while idle_fd and partial_fd are still open MUST NOT deadlock!
+  const auto t0 = std::chrono::steady_clock::now();
+  collector.stop();
+  const auto stop_ms = std::chrono::duration<double, std::milli>(
+                           std::chrono::steady_clock::now() - t0)
+                           .count();
+  SL_EXPECT_TRUE(stop_ms < 500.0);
+
+  ::close(idle_fd);
+  ::close(partial_fd);
+}
+
+SL_TEST(merkle_odd_leaf_promotion_and_offline_failed_send_accounting) {
+  // Odd-leaf promotion: [A, B, C] MUST NOT equal [A, B, C, C] (prevents second-preimage).
+  const std::string a = streamledger::Sha256::hash_hex("leaf_a");
+  const std::string b = streamledger::Sha256::hash_hex("leaf_b");
+  const std::string c = streamledger::Sha256::hash_hex("leaf_c");
+  const std::string root3 = streamledger::MerkleLineage::compute_merkle_root({a, b, c});
+  const std::string root4 = streamledger::MerkleLineage::compute_merkle_root({a, b, c, c});
+  SL_EXPECT_TRUE(root3 != root4);
+
+  // Every leaf in odd-sized tree (3 and 5 leaves) has a valid inclusion proof.
+  for (size_t i = 0; i < 3; ++i) {
+    auto proof = streamledger::MerkleLineage::generate_proof({a, b, c}, i);
+    SL_EXPECT_TRUE(streamledger::MerkleLineage::verify_proof(proof, root3));
+  }
+  const std::string d = streamledger::Sha256::hash_hex("leaf_d");
+  const std::string e = streamledger::Sha256::hash_hex("leaf_e");
+  const std::vector<std::string> five{a, b, c, d, e};
+  const std::string root5 = streamledger::MerkleLineage::compute_merkle_root(five);
+  for (size_t i = 0; i < 5; ++i) {
+    auto proof = streamledger::MerkleLineage::generate_proof(five, i);
+    SL_EXPECT_TRUE(streamledger::MerkleLineage::verify_proof(proof, root5));
+  }
+
+  // Offline collector: client accurately reports failed_send_events (never fake flushed!).
+  {
+    streamledger::LineageClient offline_client("/tmp/sl_nonexistent_collector.sock",
+                                               "job_off", "disp_0");
+    std::vector<streamledger::ShardManifest> m{{"s0", 10, 1U}};
+    offline_client.register_iterator_init("ds", m, "dag1", "dag1");
+    offline_client.flush();
+    const auto st = offline_client.stats();
+    SL_EXPECT_EQ(st.flushed_events, 0U);
+    SL_EXPECT_EQ(st.failed_send_events, 1U);
+    offline_client.shutdown();
+  }
 }
 
 int main() {

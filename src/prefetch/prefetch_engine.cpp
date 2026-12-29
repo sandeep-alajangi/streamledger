@@ -45,15 +45,22 @@ class SplitMix64 {
 };
 
 std::string json_escape(const std::string& s) {
+  static constexpr char kHex[] = "0123456789abcdef";
   std::string out;
-  out.reserve(s.size() + 4);
-  for (char ch : s) {
+  out.reserve(s.size() + 8);
+  for (unsigned char ch : s) {
     switch (ch) {
       case '\\':
         out += "\\\\";
         break;
       case '"':
         out += "\\\"";
+        break;
+      case '\b':
+        out += "\\b";
+        break;
+      case '\f':
+        out += "\\f";
         break;
       case '\n':
         out += "\\n";
@@ -65,7 +72,13 @@ std::string json_escape(const std::string& s) {
         out += "\\t";
         break;
       default:
-        out.push_back(ch);
+        if (ch < 0x20U) {
+          out += "\\u00";
+          out.push_back(kHex[(ch >> 4U) & 0x0FU]);
+          out.push_back(kHex[ch & 0x0FU]);
+        } else {
+          out.push_back(static_cast<char>(ch));
+        }
         break;
     }
   }

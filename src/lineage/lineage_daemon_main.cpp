@@ -1,6 +1,5 @@
-#include <csignal>
-#include <atomic>
 #include <chrono>
+#include <csignal>
 #include <iostream>
 #include <string>
 #include <thread>
@@ -8,9 +7,9 @@
 #include "streamledger/lineage_client.hpp"
 
 namespace {
-std::atomic<bool> g_shutdown{false};
+volatile std::sig_atomic_t g_shutdown = 0;
 void handle_signal(int) {
-  g_shutdown.store(true, std::memory_order_release);
+  g_shutdown = 1;
 }
 }  // namespace
 
@@ -24,7 +23,7 @@ int main(int argc, char** argv) {
     streamledger::LineageCollectorServer server(sock_path);
     server.start();
     std::cout << "[streamledger_lineage_daemon] listening on " << sock_path << std::endl;
-    while (!g_shutdown.load(std::memory_order_acquire)) {
+    while (g_shutdown == 0) {
       std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
     server.stop();
